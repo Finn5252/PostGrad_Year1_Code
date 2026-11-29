@@ -52,7 +52,7 @@ REG_LAMBDA = 0 # weight of the smoothing loss, 0 = not trained on
 REG_MODE = "error" # "error" penalises roughness of prediction - target, "prediction" of the prediction itself
 
 # additional loss
-SURFACE_LOSS = "None" # None, "drag" or "cp"
+SURFACE_LOSS = None # None, "drag" or "cp"
 LOSS_WEIGHTING = "fixed" # "fixed" or "cov"
 SURFACE_LAMBDA = 1.0 # weight of the surface term against the field term
 FIELD_LOSS_REF = 4.7e-6 # typical field loss size
