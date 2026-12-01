@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-from matplotlib.colors import LogNorm
 import numpy as np
 from scipy.interpolate import griddata
 from scipy.ndimage import gaussian_filter
@@ -32,8 +31,6 @@ DRAW_FOIL = True # draw the analytic outline
 MASK_RADIUS = 0.01 # grid points further than this from any cell centre are masked
 
 DPI = 150
-
-DENSITY_BINS = 200 # histogram bins per axis for parity point density
 
 # paper figures (parity, force parity, history) are drawn at their printed size,
 # so include them unscaled: width=\columnwidth or \textwidth
@@ -211,30 +208,26 @@ def plot_error(case: dict, field_index: int) -> None:
     print(f"[plot] {out.name}  NMAPE={nmape:.3f}%")
 
 
-def _point_density(x, y, bins = DENSITY_BINS):
-    "Count of points in each point's 2D histogram bin (fast stand-in for a KDE)."
-    counts, xe, ye = np.histogram2d(x, y, bins = bins)
-    ix = np.clip(np.searchsorted(xe, x, side = "right") - 1, 0, bins - 1)
-    iy = np.clip(np.searchsorted(ye, y, side = "right") - 1, 0, bins - 1)
-    return counts[ix, iy]
-
-
 def _save_paper(fig, stem: str) -> None:
     "Save a paper figure in every format in PAPER_FORMATS."
     for fmt in PAPER_FORMATS:
         fig.savefig(FIG_DIR / f"{stem}.{fmt}", dpi = PAPER_DPI, bbox_inches = "tight")
 
 
-def _thin_to_pixels(x, y, dens, n = 1500):
+def _thin_to_pixels(x, y, c, n = 1500, seed = 0):
     """
-    Keep one point per tiny cell (n per axis, finer than the printed pixels),
-    sorted so the densest are drawn last. Looks the same, draws far faster.
+    Keep one randomly chosen point per tiny cell (n per axis, finer than the
+    printed pixels), in random order. Random order stops whichever case is
+    stored last from painting over the rest; thinning makes it draw far faster.
     """
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(len(x))
+    x, y, c = x[perm], y[perm], c[perm]
     qx = ((x - x.min()) / (np.ptp(x) or 1) * (n - 1)).astype(np.int64)
     qy = ((y - y.min()) / (np.ptp(y) or 1) * (n - 1)).astype(np.int64)
     _, keep = np.unique(qx * n + qy, return_index = True)
-    keep = keep[np.argsort(dens[keep])] # densest drawn last, on top
-    return x[keep], y[keep], dens[keep]
+    keep = rng.permutation(keep) # unique() sorts by cell, so shuffle again
+    return x[keep], y[keep], c[keep]
 
 
 def _panel_letter(ax, k: int) -> None:
@@ -245,7 +238,7 @@ def _panel_letter(ax, k: int) -> None:
 
 @plt.rc_context(PAPER_RC)
 def plot_parity() -> None:
-    "Predicted against actual for every case in the split, shaded by point density."
+    "Predicted against actual for every case in the split, shaded by camber."
     if not PARITY_FILE.exists():
         print(f"[plot] no {PARITY_FILE.name}, skipping parity "
               "(run evaluate.py with PARITY_ALL = True)")
@@ -263,20 +256,11 @@ def plot_parity() -> None:
                            layout = "constrained")
     ax = np.atleast_1d(ax)
 
-    # densities first, so both panels share one colour scale and one colourbar
-    xy, dens = [], []
     for k, name in enumerate(names):
-        scale = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])[2]
-        x, y = true[:, k] * scale, pred[:, k] * scale
-        xy.append((x, y))
-        dens.append(_point_density(x, y))
-    norm = LogNorm(vmin = 1, vmax = max(d.max() for d in dens))
-
-    for k, name in enumerate(names):
-        label, unit, _, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
-        x, y, d = _thin_to_pixels(*xy[k], dens[k])
-        sc = ax[k].scatter(x, y, c = d, s = 0.15,
-                           linewidths = 0, cmap = "viridis", norm = norm,
+        label, unit, scale, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
+        x, y, c = _thin_to_pixels(true[:, k] * scale, pred[:, k] * scale, camber)
+        sc = ax[k].scatter(x, y, c = c, s = 0.15,
+                           linewidths = 0, cmap = "viridis", vmin = 0.0, vmax = 0.04,
                            rasterized = True)
 
         # one range for both axes, so the 1:1 line runs corner to corner
@@ -296,7 +280,7 @@ def plot_parity() -> None:
 
     # one legend and one colourbar for both panels
     fig.legend(*ax[0].get_legend_handles_labels(), loc = "outside upper center", ncol = 2)
-    fig.colorbar(sc, ax = ax, label = "points per bin", location = "bottom",
+    fig.colorbar(sc, ax = ax, label = "maximum camber [m]", location = "bottom",
                  shrink = 0.8, aspect = 30)
 
     #fig.suptitle(f"Parity -- {n_cases} cases, {pred.shape[0]:,} points per field "
