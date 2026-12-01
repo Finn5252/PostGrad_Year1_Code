@@ -225,6 +225,24 @@ def _save_paper(fig, stem: str) -> None:
         fig.savefig(FIG_DIR / f"{stem}.{fmt}", dpi = PAPER_DPI, bbox_inches = "tight")
 
 
+def _thin_to_pixels(x, y, dens, n = 1500):
+    """
+    Keep one point per tiny cell (n per axis, finer than the printed pixels),
+    sorted so the densest are drawn last. Looks the same, draws far faster.
+    """
+    qx = ((x - x.min()) / (np.ptp(x) or 1) * (n - 1)).astype(np.int64)
+    qy = ((y - y.min()) / (np.ptp(y) or 1) * (n - 1)).astype(np.int64)
+    _, keep = np.unique(qx * n + qy, return_index = True)
+    keep = keep[np.argsort(dens[keep])] # densest drawn last, on top
+    return x[keep], y[keep], dens[keep]
+
+
+def _panel_letter(ax, k: int) -> None:
+    "(a), (b), ... in the lower right corner, for referring to panels in the text."
+    ax.text(0.97, 0.04, f"({chr(ord('a') + k)})", transform = ax.transAxes,
+            ha = "right", va = "bottom")
+
+
 @plt.rc_context(PAPER_RC)
 def plot_parity() -> None:
     "Predicted against actual for every case in the split, shaded by point density."
@@ -239,8 +257,10 @@ def plot_parity() -> None:
     n_cases = len(z["dp_ids"])
     stride = int(z["stride"])
 
-    # full page width, constrained layout makes room for the shared legend and colourbar
-    fig, ax = plt.subplots(1, len(names), figsize = (PAGE_W, 3.3), layout = "constrained")
+    # one column wide, panels stacked; constrained layout makes room for the
+    # shared legend and colourbar
+    fig, ax = plt.subplots(len(names), 1, figsize = (COL_W, 2.75 * len(names) + 0.8),
+                           layout = "constrained")
     ax = np.atleast_1d(ax)
 
     # densities first, so both panels share one colour scale and one colourbar
@@ -254,9 +274,8 @@ def plot_parity() -> None:
 
     for k, name in enumerate(names):
         label, unit, _, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
-        x, y = xy[k]
-        order = np.argsort(dens[k]) # densest drawn last, on top
-        sc = ax[k].scatter(x[order], y[order], c = dens[k][order], s = 0.15,
+        x, y, d = _thin_to_pixels(*xy[k], dens[k])
+        sc = ax[k].scatter(x, y, c = d, s = 0.15,
                            linewidths = 0, cmap = "viridis", norm = norm,
                            rasterized = True)
 
@@ -273,10 +292,12 @@ def plot_parity() -> None:
         ax[k].set_xlabel(f"Actual {label.lower()} [{unit}]" if unit else f"Actual {label}")
         ax[k].set_ylabel(f"Predicted {label.lower()} [{unit}]" if unit else f"Predicted {label}")
         ax[k].set_aspect("equal", adjustable = "box")
+        _panel_letter(ax[k], k)
 
     # one legend and one colourbar for both panels
     fig.legend(*ax[0].get_legend_handles_labels(), loc = "outside upper center", ncol = 2)
-    fig.colorbar(sc, ax = ax, label = "points per bin", shrink = 0.85)
+    fig.colorbar(sc, ax = ax, label = "points per bin", location = "bottom",
+                 shrink = 0.8, aspect = 30)
 
     #fig.suptitle(f"Parity -- {n_cases} cases, {pred.shape[0]:,} points per field "
                  #f"(every {stride}th node)", fontsize = 10)
@@ -338,7 +359,8 @@ def plot_force_parity() -> None:
     rows = json.loads(FORCES_FILE.read_text())
     v_in = np.array([r["V_in"] for r in rows])
 
-    fig, ax = plt.subplots(1, 2, figsize=(PAGE_W, 3.1), layout="constrained")
+    # one column wide, panels stacked
+    fig, ax = plt.subplots(2, 1, figsize=(COL_W, 6.3), layout="constrained")
 
     sc, rel_l = _force_panel(
         ax[0],
@@ -354,8 +376,11 @@ def plot_force_parity() -> None:
         v_in, "pressure drag coefficient", "$C_{D,p}$", 0.10,
     )
 
+    for k, a in enumerate(ax):
+        _panel_letter(a, k)
     fig.colorbar(
-        sc, ax=ax, label="inlet velocity [m/s]", shrink=0.85
+        sc, ax=ax, label="inlet velocity [m/s]", location="bottom",
+        shrink=0.8, aspect=30
     )
     #fig.suptitle(
         #f"Integrated forces -- {len(rows)} cases. "
