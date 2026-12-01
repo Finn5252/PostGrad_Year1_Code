@@ -35,6 +35,31 @@ DPI = 150
 
 DENSITY_BINS = 200 # histogram bins per axis for parity point density
 
+# paper figures (parity, force parity, history) are drawn at their printed size,
+# so include them unscaled: width=\columnwidth or \textwidth
+COL_W = 3.5 # one column of a two-column paper, inches
+PAGE_W = 7.2 # full page width, inches
+PAPER_DPI = 300 # for the png, and for the rasterised scatter inside the pdf/svg
+PAPER_FORMATS = ("png", "pdf", "svg")
+
+PAPER_RC = {
+    "font.family": "serif",
+    "font.serif": ["Times New Roman", "STIXGeneral", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "font.size": 8,
+    "axes.labelsize": 8,
+    "xtick.labelsize": 7,
+    "ytick.labelsize": 7,
+    "legend.fontsize": 7,
+    "axes.linewidth": 0.6,
+    "xtick.major.width": 0.6,
+    "ytick.major.width": 0.6,
+    "lines.linewidth": 0.8,
+    "legend.frameon": False,
+    "pdf.fonttype": 42, # embed TrueType, which journals ask for
+    "svg.fonttype": "none", # keep text as editable text in the svg
+}
+
 # name, unit, scale factor, colour map
 FIELD_LABELS = {
     "static_pressure": ("Pressure", "kPa", 1e-3, "autumn_r"),
@@ -194,6 +219,13 @@ def _point_density(x, y, bins = DENSITY_BINS):
     return counts[ix, iy]
 
 
+def _save_paper(fig, stem: str) -> None:
+    "Save a paper figure in every format in PAPER_FORMATS."
+    for fmt in PAPER_FORMATS:
+        fig.savefig(FIG_DIR / f"{stem}.{fmt}", dpi = PAPER_DPI, bbox_inches = "tight")
+
+
+@plt.rc_context(PAPER_RC)
 def plot_parity() -> None:
     "Predicted against actual for every case in the split, shaded by point density."
     if not PARITY_FILE.exists():
@@ -207,36 +239,48 @@ def plot_parity() -> None:
     n_cases = len(z["dp_ids"])
     stride = int(z["stride"])
 
-    fig, ax = plt.subplots(1, len(names), figsize = (6 * len(names), 5.5))
+    # full page width, constrained layout makes room for the shared legend and colourbar
+    fig, ax = plt.subplots(1, len(names), figsize = (PAGE_W, 3.3), layout = "constrained")
     ax = np.atleast_1d(ax)
 
+    # densities first, so both panels share one colour scale and one colourbar
+    xy, dens = [], []
     for k, name in enumerate(names):
-        label, unit, scale, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
+        scale = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])[2]
         x, y = true[:, k] * scale, pred[:, k] * scale
-        dens = _point_density(x, y)
-        order = np.argsort(dens) # densest drawn last, on top
-        sc = ax[k].scatter(x[order], y[order], c = dens[order], s = 0.5,
-                           cmap = "viridis", norm = LogNorm(),
+        xy.append((x, y))
+        dens.append(_point_density(x, y))
+    norm = LogNorm(vmin = 1, vmax = max(d.max() for d in dens))
+
+    for k, name in enumerate(names):
+        label, unit, _, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
+        x, y = xy[k]
+        order = np.argsort(dens[k]) # densest drawn last, on top
+        sc = ax[k].scatter(x[order], y[order], c = dens[k][order], s = 0.15,
+                           linewidths = 0, cmap = "viridis", norm = norm,
                            rasterized = True)
 
         # one range for both axes, so the 1:1 line runs corner to corner
         lo = min(ax[k].get_xlim()[0], ax[k].get_ylim()[0])
         hi = max(ax[k].get_xlim()[1], ax[k].get_ylim()[1])
         line = np.array([lo, hi])
-        ax[k].plot(line, line, "r--", linewidth = 1, label = "1:1 line")
+        ax[k].plot(line, line, "r--", label = "1:1 line")
         # true relative bands
-        ax[k].plot(line, line * 1.1, "k--", linewidth = 0.7, label = "+10% error")
-        ax[k].plot(line, line * 0.9, "k--", linewidth = 0.7, label = "-10% error")
-        ax[k].set_xlabel(f"Actual {label} [{unit}]" if unit else f"Actual {label}")
-        ax[k].set_ylabel(f"Predicted {label} [{unit}]" if unit else f"Predicted {label}")
+        ax[k].plot(line, line * 1.1, "k--", linewidth = 0.6, label = r"$\pm$10% error")
+        ax[k].plot(line, line * 0.9, "k--", linewidth = 0.6)
+        ax[k].set_xlim(line)
+        ax[k].set_ylim(line)
+        ax[k].set_xlabel(f"Actual {label.lower()} [{unit}]" if unit else f"Actual {label}")
+        ax[k].set_ylabel(f"Predicted {label.lower()} [{unit}]" if unit else f"Predicted {label}")
         ax[k].set_aspect("equal", adjustable = "box")
-        ax[k].legend(loc = "upper left", fontsize = 8)
-        fig.colorbar(sc, ax = ax[k], label = "points per bin")
+
+    # one legend and one colourbar for both panels
+    fig.legend(*ax[0].get_legend_handles_labels(), loc = "outside upper center", ncol = 2)
+    fig.colorbar(sc, ax = ax, label = "points per bin", shrink = 0.85)
 
     #fig.suptitle(f"Parity -- {n_cases} cases, {pred.shape[0]:,} points per field "
                  #f"(every {stride}th node)", fontsize = 10)
-    fig.tight_layout()
-    fig.savefig(FIG_DIR / "parity.png", dpi = DPI, bbox_inches = "tight")
+    _save_paper(fig, "parity")
     plt.close(fig)
 
 
@@ -250,8 +294,8 @@ def _force_panel(ax, true, pred, v_in, label, symbol, band):
     bias = float(err.mean())
 
     sc = ax.scatter(
-        true, pred, c=v_in, s=22, cmap="plasma",
-        edgecolor="k", linewidth=0.3, zorder=3
+        true, pred, c=v_in, s=10, cmap="plasma",
+        edgecolor="k", linewidth=0.25, zorder=3
     )
 
     lo = min(true.min(), pred.min())
@@ -259,20 +303,20 @@ def _force_panel(ax, true, pred, v_in, label, symbol, band):
     pad = 0.05 * (hi - lo) if hi > lo else 0.05
     line = np.array([lo - pad, hi + pad])
 
-    ax.plot(line, line, "r--", linewidth=1,
+    ax.plot(line, line, "r--",
             label="1:1 line", zorder=2)
-    ax.plot(line, line * (1 + band), "k--", linewidth=0.7,
-            label=f"+{band:.0%} error", zorder=2)
-    ax.plot(line, line * (1 - band), "k--", linewidth=0.7,
-            label=f"-{band:.0%} error", zorder=2)
+    ax.plot(line, line * (1 + band), "k--", linewidth=0.6,
+            label=rf"$\pm${band:.0%} error", zorder=2)
+    ax.plot(line, line * (1 - band), "k--", linewidth=0.6, zorder=2)
 
     ax.set_xlim(line)
     ax.set_ylim(line)
-    ax.set_xlabel(f"CFD {label}, {symbol}")
-    ax.set_ylabel(f"Predicted {label}, {symbol}")
+    # the full name goes in the caption; the symbol keeps the label short
+    ax.set_xlabel(f"CFD {symbol}")
+    ax.set_ylabel(f"Predicted {symbol}")
     ax.set_aspect("equal", adjustable="box")
     ax.grid(True, alpha=0.2)
-    ax.legend(loc="upper left", fontsize=8)
+    ax.legend(loc="upper left")
     #ax.set_title(
         #f"{label}\nmean |error| = {mean_abs:.5f} ({rel:.2f}%), "
         #f"bias = {bias:+.5f}",
@@ -281,6 +325,7 @@ def _force_panel(ax, true, pred, v_in, label, symbol, band):
     return sc, rel
 
 
+@plt.rc_context(PAPER_RC)
 def plot_force_parity() -> None:
     "Integrated lift and pressure drag, predicted against CFD."
     if not FORCES_FILE.exists():
@@ -293,7 +338,7 @@ def plot_force_parity() -> None:
     rows = json.loads(FORCES_FILE.read_text())
     v_in = np.array([r["V_in"] for r in rows])
 
-    fig, ax = plt.subplots(1, 2, figsize=(13, 6))
+    fig, ax = plt.subplots(1, 2, figsize=(PAGE_W, 3.1), layout="constrained")
 
     sc, rel_l = _force_panel(
         ax[0],
@@ -310,7 +355,7 @@ def plot_force_parity() -> None:
     )
 
     fig.colorbar(
-        sc, ax=ax, label="inlet velocity [m/s]", fraction=0.025
+        sc, ax=ax, label="inlet velocity [m/s]", shrink=0.85
     )
     #fig.suptitle(
         #f"Integrated forces -- {len(rows)} cases. "
@@ -318,12 +363,12 @@ def plot_force_parity() -> None:
         #fontsize=10
     #)
 
-    out = FIG_DIR / "force_parity.png"
-    fig.savefig(out, dpi=DPI, bbox_inches="tight")
+    _save_paper(fig, "force_parity")
     plt.close(fig)
-    print(f"[plot] {out.name}  Cl {rel_l:.2f}%, Cdp {rel_d:.2f}%")
+    print(f"[plot] force_parity  Cl {rel_l:.2f}%, Cdp {rel_d:.2f}%")
 
 
+@plt.rc_context(PAPER_RC)
 def plot_history() -> None:
     "Training and validation loss against epoch"
     path = RUN_DIR / "history.csv"
@@ -340,18 +385,20 @@ def plot_history() -> None:
             test.append(float(row["test_loss"]))
             lr.append(float(row["lr"]))
 
-    fig, ax = plt.subplots(figsize = (8, 5))
-    ax.semilogy(epochs, train, linewidth = 0.8, label = "training")
-    ax.semilogy(epochs, val, linewidth = 0.8, label = "validation")
+    # one column wide
+    fig, ax = plt.subplots(figsize = (COL_W, 2.5), layout = "constrained")
+    ax.semilogy(epochs, train, label = "training")
+    ax.semilogy(epochs, val, label = "validation")
     # all-NaN when LOG_TEST_EACH_EPOCH is False
     if not np.all(np.isnan(test)):
-        ax.semilogy(epochs, test, linewidth = 0.8, label = "test")
+        ax.semilogy(epochs, test, label = "test")
 
     best = int(np.nanargmin(val))
-    ax.axvline(epochs[best], color = "k", linestyle = ":", linewidth = 0.8)
-    ax.annotate(f"best epoch {epochs[best]}\nval = {val[best]:.3e}",
-                xy = (epochs[best], val[best]), xytext = (10, 20),
-                textcoords = "offset points", fontsize = 8)
+    ax.axvline(epochs[best], color = "k", linestyle = ":", linewidth = 0.6)
+    ax.annotate(f"best epoch {epochs[best]}\nval = {val[best]:.2e}",
+                xy = (epochs[best], val[best]), xytext = (-4, 45),
+                textcoords = "offset points", fontsize = 7, ha = "right",
+                bbox = dict(boxstyle = "square,pad=0.2", fc = "white", ec = "none"))
 
     # mark the learning-rate decay steps
     #for i in range(1, len(lr)):
@@ -362,8 +409,7 @@ def plot_history() -> None:
     ax.set_ylabel("Loss")
     ax.legend()
     ax.grid(True, which = "both", alpha = 0.2)
-    fig.tight_layout()
-    fig.savefig(FIG_DIR / "history.png", dpi = DPI, bbox_inches = "tight")
+    _save_paper(fig, "history")
     plt.close(fig)
 
 
