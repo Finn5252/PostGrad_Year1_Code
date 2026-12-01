@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
 import numpy as np
 from scipy.interpolate import griddata
 from scipy.ndimage import gaussian_filter
@@ -31,6 +32,8 @@ DRAW_FOIL = True # draw the analytic outline
 MASK_RADIUS = 0.01 # grid points further than this from any cell centre are masked
 
 DPI = 150
+
+DENSITY_BINS = 200 # histogram bins per axis for parity point density
 
 # name, unit, scale factor, colour map
 FIELD_LABELS = {
@@ -183,8 +186,16 @@ def plot_error(case: dict, field_index: int) -> None:
     print(f"[plot] {out.name}  NMAPE={nmape:.3f}%")
 
 
+def _point_density(x, y, bins = DENSITY_BINS):
+    "Count of points in each point's 2D histogram bin (fast stand-in for a KDE)."
+    counts, xe, ye = np.histogram2d(x, y, bins = bins)
+    ix = np.clip(np.searchsorted(xe, x, side = "right") - 1, 0, bins - 1)
+    iy = np.clip(np.searchsorted(ye, y, side = "right") - 1, 0, bins - 1)
+    return counts[ix, iy]
+
+
 def plot_parity() -> None:
-    "Predicted against actual for every case in the split, shaded by camber."
+    "Predicted against actual for every case in the split, shaded by point density."
     if not PARITY_FILE.exists():
         print(f"[plot] no {PARITY_FILE.name}, skipping parity "
               "(run evaluate.py with PARITY_ALL = True)")
@@ -201,10 +212,11 @@ def plot_parity() -> None:
 
     for k, name in enumerate(names):
         label, unit, scale, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
-        # small and semi-transparent
-        sc = ax[k].scatter(true[:, k] * scale, pred[:, k] * scale,
-                           c = camber, s = 0.3, alpha = 0.3,
-                           cmap = "viridis", vmin = 0.0, vmax = 0.04,
+        x, y = true[:, k] * scale, pred[:, k] * scale
+        dens = _point_density(x, y)
+        order = np.argsort(dens) # densest drawn last, on top
+        sc = ax[k].scatter(x[order], y[order], c = dens[order], s = 0.5,
+                           cmap = "viridis", norm = LogNorm(),
                            rasterized = True)
 
         # one range for both axes, so the 1:1 line runs corner to corner
@@ -219,7 +231,7 @@ def plot_parity() -> None:
         ax[k].set_ylabel(f"Predicted {label} [{unit}]" if unit else f"Predicted {label}")
         ax[k].set_aspect("equal", adjustable = "box")
         ax[k].legend(loc = "upper left", fontsize = 8)
-        fig.colorbar(sc, ax = ax[k], label = "maximum camber, m")
+        fig.colorbar(sc, ax = ax[k], label = "points per bin")
 
     #fig.suptitle(f"Parity -- {n_cases} cases, {pred.shape[0]:,} points per field "
                  #f"(every {stride}th node)", fontsize = 10)
