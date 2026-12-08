@@ -217,8 +217,8 @@ def _save_paper(fig, stem: str) -> None:
 def _thin_to_pixels(x, y, c, n = 1500, seed = 0):
     """
     Keep one randomly chosen point per tiny cell (n per axis, finer than the
-    printed pixels), in random order. Random order stops whichever case is
-    stored last from painting over the rest; thinning makes it draw far faster.
+    printed pixels), sorted by c so the highest values are drawn last, on top.
+    Thinning makes it draw far faster and looks the same.
     """
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(x))
@@ -226,7 +226,7 @@ def _thin_to_pixels(x, y, c, n = 1500, seed = 0):
     qx = ((x - x.min()) / (np.ptp(x) or 1) * (n - 1)).astype(np.int64)
     qy = ((y - y.min()) / (np.ptp(y) or 1) * (n - 1)).astype(np.int64)
     _, keep = np.unique(qx * n + qy, return_index = True)
-    keep = rng.permutation(keep) # unique() sorts by cell, so shuffle again
+    keep = keep[np.argsort(c[keep], kind = "stable")] # high camber on top
     return x[keep], y[keep], c[keep]
 
 
@@ -238,7 +238,7 @@ def _panel_letter(ax, k: int) -> None:
 
 @plt.rc_context(PAPER_RC)
 def plot_parity() -> None:
-    "Predicted against actual for every case in the split, shaded by camber."
+    "Predicted against actual for every case in the split, shaded by camber (highest on top)."
     if not PARITY_FILE.exists():
         print(f"[plot] no {PARITY_FILE.name}, skipping parity "
               "(run evaluate.py with PARITY_ALL = True)")
@@ -251,35 +251,36 @@ def plot_parity() -> None:
     stride = int(z["stride"])
 
     # one column wide, panels stacked; constrained layout makes room for the
-    # shared legend and colourbar
-    fig, ax = plt.subplots(len(names), 1, figsize = (COL_W, 2.75 * len(names) + 0.8),
+    # shared colourbar
+    fig, ax = plt.subplots(len(names), 1, figsize = (COL_W, 2.75 * len(names) + 0.6),
                            layout = "constrained")
     ax = np.atleast_1d(ax)
 
     for k, name in enumerate(names):
         label, unit, scale, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
         x, y, c = _thin_to_pixels(true[:, k] * scale, pred[:, k] * scale, camber)
-        sc = ax[k].scatter(x, y, c = c, s = 1.0,
+        # larger, semi-transparent points, high camber on top
+        sc = ax[k].scatter(x, y, c = c, s = 3, alpha = 0.6,
                            linewidths = 0, cmap = "viridis", vmin = 0.0, vmax = 0.04,
-                           rasterized = True, zorder = 3)
+                           rasterized = True)
 
         # one range for both axes, so the 1:1 line runs corner to corner
         lo = min(ax[k].get_xlim()[0], ax[k].get_ylim()[0])
         hi = max(ax[k].get_xlim()[1], ax[k].get_ylim()[1])
         line = np.array([lo, hi])
-        ax[k].plot(line, line, "r--", linewidth = 0.6, label = "1:1 line")
+        ax[k].plot(line, line, "r--", label = "1:1 line")
         # true relative bands
-        ax[k].plot(line, line * 1.1, "k--", linewidth = 0.6, label = r"$\pm$10% error")
-        ax[k].plot(line, line * 0.9, "k--", linewidth = 0.6)
+        ax[k].plot(line, line * 1.1, "k--", linewidth = 0.6, label = "+10% error")
+        ax[k].plot(line, line * 0.9, "k--", linewidth = 0.6, label = "-10% error")
         ax[k].set_xlim(line)
         ax[k].set_ylim(line)
         ax[k].set_xlabel(f"Actual {label.lower()} [{unit}]" if unit else f"Actual {label}")
         ax[k].set_ylabel(f"Predicted {label.lower()} [{unit}]" if unit else f"Predicted {label}")
         ax[k].set_aspect("equal", adjustable = "box")
+        ax[k].grid(True, linewidth = 0.4, alpha = 0.5)
+        ax[k].legend(loc = "upper left", frameon = True)
         _panel_letter(ax[k], k)
 
-    # one legend and one colourbar for both panels
-    fig.legend(*ax[0].get_legend_handles_labels(), loc = "outside upper center", ncol = 2)
     fig.colorbar(sc, ax = ax, label = "maximum camber [m]", location = "bottom",
                  shrink = 0.8, aspect = 30)
 
@@ -350,14 +351,14 @@ def plot_force_parity() -> None:
         ax[0],
         np.array([r["Cl_cfd"] for r in rows]),
         np.array([r["Cl_pred"] for r in rows]),
-        v_in, "lift coefficient", "$C_L$", 0.05,
+        v_in, "lift coefficient", "$C_l$", 0.05,
     )
 
     _, rel_d = _force_panel(
         ax[1],
         np.array([r["Cdp_cfd"] for r in rows]),
         np.array([r["Cdp_pred"] for r in rows]),
-        v_in, "pressure drag coefficient", "$C_{D,p}$", 0.10,
+        v_in, "pressure drag coefficient", "$C_{d,p}$", 0.10,
     )
 
     for k, a in enumerate(ax):
