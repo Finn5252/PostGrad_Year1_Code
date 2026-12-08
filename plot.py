@@ -259,15 +259,15 @@ def plot_parity() -> None:
     for k, name in enumerate(names):
         label, unit, scale, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
         x, y, c = _thin_to_pixels(true[:, k] * scale, pred[:, k] * scale, camber)
-        sc = ax[k].scatter(x, y, c = c, s = 0.15,
+        sc = ax[k].scatter(x, y, c = c, s = 1.0,
                            linewidths = 0, cmap = "viridis", vmin = 0.0, vmax = 0.04,
-                           rasterized = True)
+                           rasterized = True, zorder = 3)
 
         # one range for both axes, so the 1:1 line runs corner to corner
         lo = min(ax[k].get_xlim()[0], ax[k].get_ylim()[0])
         hi = max(ax[k].get_xlim()[1], ax[k].get_ylim()[1])
         line = np.array([lo, hi])
-        ax[k].plot(line, line, "r--", label = "1:1 line")
+        ax[k].plot(line, line, "r--", linewidth = 0.6, label = "1:1 line")
         # true relative bands
         ax[k].plot(line, line * 1.1, "k--", linewidth = 0.6, label = r"$\pm$10% error")
         ax[k].plot(line, line * 0.9, "k--", linewidth = 0.6)
