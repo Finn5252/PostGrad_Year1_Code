@@ -1,0 +1,79 @@
+# -*- coding: utf-8 -*-
+# Workbench 2025 R2 batch journal, rendered and run by ansys_pipeline.py with
+#     RunWB2.exe -B -R <this file>
+# IronPython 2.7: no f-strings, no pathlib.
+#
+# For each candidate: set the parameters on design point 0, update one component
+# of the Fluent system (Mesh for the optimisation, Solution for verification),
+# then copy every mesh, case or data file that the update wrote into the
+# candidate's own folder. The project is never saved, so the retained DOE design
+# points are not touched. Only dp0's working files are overwritten.
+#
+# {REQUEST} is replaced with the path of the request JSON written by the driver.
+
+import json
+import os
+import shutil
+import time
+import traceback
+
+REQUEST = r"{REQUEST}"
+
+
+def write_json(path, obj):
+    f = open(path, "w")
+    try:
+        f.write(json.dumps(obj, indent=2))
+    finally:
+        f.close()
+
+
+def new_files(root, suffixes, since):
+    "Files under root whose name ends in one of suffixes, modified at or after since"
+    hits = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in filenames:
+            low = name.lower()
+            if not any([low.endswith(s) for s in suffixes]):
+                continue
+            path = os.path.join(dirpath, name)
+            if os.path.getmtime(path) >= since:
+                hits.append(path)
+    return hits
+
+
+f = open(REQUEST)
+req = json.loads(f.read())
+f.close()
+
+Open(FilePath=req["project"])
+dp = Parameters.GetDesignPoint(Name="0")
+system = GetSystem(Name=req["system"])
+component = system.GetComponent(Name=req["component"])
+# the whole of dp0, since the mesh transfer file is not always under the system's own folder
+watch = os.path.join(os.path.splitext(req["project"])[0] + "_files", "dp0")
+
+for cand in req["candidates"]:
+    out_dir = cand["out_dir"]
+    status = {"id": cand["id"], "ok": False}
+    t0 = time.time()
+    try:
+        for pair in cand["expressions"]:
+            dp.SetParameterExpression(Parameter=Parameters.GetParameter(Name=pair[0]),
+                                      Expression=pair[1])
+        since = time.time()
+        component.Update(AllDependencies=True)
+        files = new_files(watch, req["suffixes"], since)
+        if not files:
+            raise RuntimeError("update finished but wrote no file ending in %s under %s"
+                               % (", ".join(req["suffixes"]), watch))
+        for path in files:
+            shutil.copy2(path, os.path.join(out_dir, os.path.basename(path)))
+        status["ok"] = True
+        status["files"] = [os.path.basename(p) for p in files]
+    except Exception:
+        status["error"] = traceback.format_exc()
+    status["seconds"] = time.time() - t0
+    write_json(os.path.join(out_dir, "wb_status.json"), status)
+
+write_json(req["done"], {"finished": True})
