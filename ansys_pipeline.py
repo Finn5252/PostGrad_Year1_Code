@@ -6,6 +6,7 @@ import concurrent.futures as cf
 import json
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +19,9 @@ FLUENT = Path(r"C:\Program Files\ANSYS Inc\v252\fluent\ntbin\win64\fluent.exe")
 # SET THIS: the project whose DOE produced the training data. Its retained design points are not changed
 WB_PROJECT = Path(r"C:\Users\26664984\Documents\Masters\Simulations\revision 3\Beckert_Finn_Simulations.wbpj")
 
-WB_SYSTEM = "FLU" # the Fluent system: Geometry, Mesh, Setup, Solution
+# The project has a Geometry system (Geom), a standalone Mesh system (SYS) and a Fluent
+# system (FLU) holding only Setup and Solution. Each cell is updated through its own system
+COMPONENT_SYSTEM = {"Mesh": "SYS", "Setup": "FLU", "Solution": "FLU"}
 # Workbench parameter ID of each scalar, and its unit in the expression
 PARAM_IDS = {"m": "P1", "p": "P2", "t": "P3", "AoA": "P4", "V_in": "P18"}
 PARAM_UNITS = {"AoA": "degree", "V_in": "m s^-1"}
@@ -104,7 +107,7 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
     done.unlink(missing_ok = True)
     request = {
         "project": str(WB_PROJECT),
-        "system": WB_SYSTEM,
+        "system": COMPONENT_SYSTEM[component],
         "component": component,
         "suffixes": list(suffixes),
         "done": str(done),
@@ -117,17 +120,37 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
     journal.write_text(TEMPLATE.read_text(encoding = "utf-8").replace("{REQUEST}", str(req_path)),
                        encoding = "utf-8")
 
-    with open(batch_dir / "wb_log.txt", "w", encoding = "utf-8", errors = "replace") as log:
+    log_path = batch_dir / "wb_log.txt"
+    print(f"[ansys] Workbench: {len(cands)} candidate(s), {component} update, log {log_path}")
+    timed_out = False
+    t0 = time.time()
+    with open(log_path, "w", encoding = "utf-8", errors = "replace") as log:
         try:
-            subprocess.run([str(RUNWB2), "-B", "-R", str(journal)], cwd = batch_dir,
-                           stdout = log, stderr = subprocess.STDOUT, timeout = WB_TIMEOUT)
+            proc = subprocess.run([str(RUNWB2), "-B", "-R", str(journal)], cwd = batch_dir,
+                                  stdout = log, stderr = subprocess.STDOUT, timeout = WB_TIMEOUT)
+            rc = proc.returncode
         except subprocess.TimeoutExpired:
-            pass # candidates without a status file are reported as failed below
+            timed_out, rc = True, None # candidates without a status file are reported as failed below
+    print(f"[ansys] Workbench finished in {(time.time() - t0) / 60:.1f} min (exit code {rc})")
+
+    # why no candidate was attempted, if Workbench stopped before its loop
+    startup = ""
+    if done.exists():
+        d = json.loads(done.read_text())
+        if not d.get("finished"):
+            startup = f"Workbench failed while {d.get('step')}: {d.get('error', '').strip()}"
+    elif timed_out:
+        startup = f"Workbench timed out after {WB_TIMEOUT} s"
+    else:
+        startup = (f"Workbench exited (code {rc}) without running the journal to the end; "
+                   f"see {log_path} and {journal}")
+    if startup and not any((c.folder / "wb_status.json").exists() for c in cands):
+        print(f"[ansys] {startup}")
 
     for c in cands:
         status_path = c.folder / "wb_status.json"
         if not status_path.exists():
-            c.ok, c.error = False, "Workbench wrote no status (crashed or timed out, see wb_log.txt)"
+            c.ok, c.error = False, startup or f"Workbench wrote no status, see {log_path}"
             continue
         status = json.loads(status_path.read_text())
         c.ok = bool(status.get("ok"))

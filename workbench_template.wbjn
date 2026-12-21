@@ -46,10 +46,20 @@ f = open(REQUEST)
 req = json.loads(f.read())
 f.close()
 
-Open(FilePath=req["project"])
-dp = Parameters.GetDesignPoint(Name="0")
-system = GetSystem(Name=req["system"])
-component = system.GetComponent(Name=req["component"])
+# a failure here (project locked, a system or component not found) is written to the done
+# file, so the driver can report it instead of only finding no candidate status
+step = "opening the project"
+try:
+    Open(FilePath=req["project"])
+    step = "getting design point 0"
+    dp = Parameters.GetDesignPoint(Name="0")
+    step = "getting system " + req["system"]
+    system = GetSystem(Name=req["system"])
+    step = "getting component " + req["component"]
+    component = system.GetComponent(Name=req["component"])
+except Exception:
+    write_json(req["done"], {"finished": False, "step": step, "error": traceback.format_exc()})
+    raise
 # the whole of dp0, since the mesh transfer file is not always under the system's own folder
 watch = os.path.join(os.path.splitext(req["project"])[0] + "_files", "dp0")
 
