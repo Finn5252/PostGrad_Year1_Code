@@ -17,7 +17,7 @@ from settings import H5_PATH, RHO, RUN_DIR
 
 # settings
 
-SPLIT = "test" # "train", "val" or "test"
+SPLIT = "val" # "train", "val" or "test"
 THRESHOLDS = [1e-4, 1e-3, 1e-2, 5e-2, 1e-1] # near-zero thresholds swept for the relative errors
 MODE = "mask" # "mask" or "floor", see RelativeErrorConfig
 
