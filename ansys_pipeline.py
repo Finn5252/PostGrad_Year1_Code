@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import concurrent.futures as cf
+import ctypes
 import json
 import re
 import shutil
 import subprocess
 import threading
 import time
+import uuid
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,13 +23,14 @@ RUNWB2 = Path(r"C:\Program Files\ANSYS Inc\v252\Framework\bin\Win64\RunWB2.exe")
 FLUENT = Path(r"C:\Program Files\ANSYS Inc\v252\fluent\ntbin\win64\fluent.exe")
 # SET THIS: a lean copy of the DOE project, with only design point 0 (File > Save As, delete the
 # other design points, save). Each session works on its own copy of it, so it is never changed itself
-WB_PROJECT = Path(r"C:\Users\26664984\Documents\Masters\Simulations\hydrofoil_lean\hydrofoil_lean.wbpj")
+WB_PROJECT = Path(r"C:\Users\26664984\Documents\Masters\Simulations\revision 3\Beckert_Finn_Simulations_Lean.wbpj")
 WB_SESSIONS = 4 # Workbench sessions meshing side by side. About 2.5 GB of RAM each
 SESSION_ROOT = WB_PROJECT.parent / "sessions" # the per-session copies, made on first use
 MAX_PROJECT_GB = 2.0 # refuse to copy a bigger project: it is probably the full DOE project
 
 # The project has a Geometry system (Geom), a standalone Mesh system (SYS) and a Fluent
 # system (FLU) holding only Setup and Solution. Each cell is updated through its own system
+GEOMETRY_SYSTEM = "Geom"
 COMPONENT_SYSTEM = {"Mesh": "SYS", "Setup": "FLU", "Solution": "FLU"}
 # Workbench parameter ID of each scalar, and its unit in the expression
 PARAM_IDS = {"m": "P1", "p": "P2", "t": "P3", "AoA": "P4", "V_in": "P18"}
@@ -43,6 +47,9 @@ FLUENT_JOBS = 3 # concurrent Fluent exports, shared by all sessions
 FLUENT_TIMEOUT = 1800 # seconds per export
 WB_TIMEOUT = 6 * 3600 # seconds for one session's share of a batch
 POLL_SECONDS = 5 # how often a running session is checked for finished candidates
+MESH_STALL = 20 * 60 # seconds without a finished design before a meshing session is stopped (normally ~4 min)
+LOCK_STALE = 5 * 60 # seconds after which another session may take over the geometry lock (normally ~1 min)
+WB_ATTEMPTS = 2 # tries per design, so a random Workbench crash does not lose a good design
 
 TEMPLATE = Path(__file__).with_name("workbench_template.wbjn")
 
@@ -106,7 +113,7 @@ def session_projects(n: int) -> list[Path]:
     """n copies of WB_PROJECT, one per Workbench session, since two sessions cannot open one project.
 
     A copy is made again when WB_PROJECT has been saved since, so a change to the lean
-    project reaches every session.
+    project reaches every session, and when discard_copy was called on it.
     """
     if not WB_PROJECT.exists():
         raise FileNotFoundError(f"Workbench project not found: {WB_PROJECT}. Set WB_PROJECT")
@@ -115,14 +122,19 @@ def session_projects(n: int) -> list[Path]:
     if size > MAX_PROJECT_GB:
         raise SystemExit(f"{files} holds {size:.1f} GB. Point WB_PROJECT at a lean copy with only "
                          f"design point 0 (or raise MAX_PROJECT_GB)")
-    stamp = WB_PROJECT.stat().st_mtime
+    # "layout" was added with the geometry lock: older copies may hold a crashed session's geometry
+    source = {"source": str(WB_PROJECT), "mtime": WB_PROJECT.stat().st_mtime, "layout": 2}
     out = []
     for k in range(n):
         dest = SESSION_ROOT / f"s{k}"
+        if dest.exists() and not (dest / "copied_from.json").exists():
+            shutil.rmtree(dest, ignore_errors = True)
+            if dest.exists(): # still held open by a stopped session
+                dest = SESSION_ROOT / f"s{k}_{uuid.uuid4().hex[:6]}"
         proj = dest / WB_PROJECT.name
         marker = dest / "copied_from.json"
         fresh = (marker.exists() and proj.exists()
-                 and json.loads(marker.read_text()).get("mtime") == stamp)
+                 and json.loads(marker.read_text()) == source)
         if not fresh:
             print(f"[ansys] copying {WB_PROJECT.name} for session {k}")
             shutil.rmtree(dest, ignore_errors = True)
@@ -132,9 +144,61 @@ def session_projects(n: int) -> list[Path]:
                 # a lock left by an open or crashed Workbench would stop the copy opening
                 shutil.copytree(files, dest / files.name,
                                 ignore = shutil.ignore_patterns("*.lock", ".lock*", "*.lck"))
-            marker.write_text(json.dumps({"source": str(WB_PROJECT), "mtime": stamp}))
+            marker.write_text(json.dumps(source))
         out.append(proj)
     return out
+
+
+def discard_copy(project: Path) -> None:
+    "Have session_projects copy this session's project again: a crash may have damaged its files"
+    try:
+        (project.parent / "copied_from.json").unlink(missing_ok = True)
+    except OSError:
+        pass
+
+
+def close_crash_windows() -> int:
+    """Press OK on Ansys's 'encountered a problem' windows, which hold a batch session up for good.
+
+    Only that message in a window titled Ansys Workbench is closed. Returns how many were.
+    """
+    user32 = ctypes.WinDLL("user32", use_last_error = True)
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [callback, wintypes.LPARAM]
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, callback, wintypes.LPARAM]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPWSTR,
+                                           wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    WM_GETTEXT, WM_CLOSE, SMTO_ABORTIFHUNG = 0x000D, 0x0010, 0x0002
+    found = []
+
+    def child_texts(hwnd) -> str:
+        texts = []
+
+        @callback
+        def each(child, _):
+            buf = ctypes.create_unicode_buffer(1024) # GetWindowText cannot read another program's controls
+            user32.SendMessageTimeoutW(child, WM_GETTEXT, 1024, buf, SMTO_ABORTIFHUNG, 500, None)
+            texts.append(buf.value)
+            return True
+
+        user32.EnumChildWindows(hwnd, each, 0)
+        return " ".join(texts)
+
+    @callback
+    def each_window(hwnd, _):
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        if user32.IsWindowVisible(wintypes.HWND(hwnd)) and buf.value.strip().lower() == "ansys workbench":
+            if "encountered a problem" in child_texts(hwnd).lower():
+                found.append(hwnd)
+        return True
+
+    user32.EnumWindows(each_window, 0)
+    for hwnd in found:
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    return len(found)
 
 
 def _read_status(c: Candidate, fallback: str) -> None:
@@ -165,6 +229,7 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
     for c in cands:
         c.folder.mkdir(parents = True, exist_ok = True)
         (c.folder / "wb_status.json").unlink(missing_ok = True)
+        c.ok, c.error, c.csv = False, "", None
 
     done = batch_dir / "wb_done.json"
     done.unlink(missing_ok = True)
@@ -172,6 +237,10 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
         "project": str(project),
         "system": COMPONENT_SYSTEM[component],
         "component": component,
+        "geometry_system": GEOMETRY_SYSTEM,
+        "lock": str(SESSION_ROOT / "geometry.lock"),
+        "lock_stale": LOCK_STALE,
+        "owner": uuid.uuid4().hex,
         "suffixes": list(suffixes),
         "done": str(done),
         "candidates": [{"id": c.id, "out_dir": str(c.folder),
@@ -185,8 +254,9 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
 
     log_path = batch_dir / "wb_log.txt"
     print(f"[ansys] Workbench{label}: {len(cands)} candidate(s), {component} update, log {log_path}")
-    timed_out = False
-    t0 = time.time()
+    timed_out = ""
+    stall = MESH_STALL if component == "Mesh" else WB_TIMEOUT # a solve has no usual time to go by
+    t0 = last = time.time()
     reported: set[str] = set()
 
     def report_finished() -> None:
@@ -201,13 +271,21 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
         proc = subprocess.Popen(wb_command(journal), cwd = batch_dir,
                                 stdout = log, stderr = subprocess.STDOUT)
         while proc.poll() is None:
-            if time.time() - t0 > WB_TIMEOUT:
-                proc.kill()
+            now = time.time()
+            if now - t0 > WB_TIMEOUT or now - last > stall:
+                timed_out = f"Workbench stopped: no design finished for {(now - last) / 60:.0f} min"
+                print(f"[ansys]{label} {timed_out}")
+                # with its child processes. Candidates without a status file are reported as failed below
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output = True)
+                if proc.poll() is None:
+                    proc.kill()
                 proc.wait()
-                timed_out = True # candidates without a status file are reported as failed below
                 break
             time.sleep(POLL_SECONDS)
+            before = len(reported)
             report_finished()
+            if len(reported) > before:
+                last = time.time()
         rc = None if timed_out else proc.returncode
     report_finished()
     print(f"[ansys] Workbench{label} finished in {(time.time() - t0) / 60:.1f} min (exit code {rc})")
@@ -219,7 +297,7 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
         if not d.get("finished"):
             startup = f"Workbench failed while {d.get('step')}: {d.get('error', '').strip()}"
     elif timed_out:
-        startup = f"Workbench timed out after {WB_TIMEOUT} s"
+        startup = timed_out
     else:
         startup = (f"Workbench exited (code {rc}) without running the journal to the end; "
                    f"see {log_path} and {journal}")
@@ -329,36 +407,73 @@ def mesh_and_export(cands: list[Candidate], batch_dir: Path, solve: bool = False
 
     The candidates are dealt round-robin to up to WB_SESSIONS Workbench sessions running
     at once, each on its own copy of the project. Each finished candidate goes straight
-    to a shared pool of FLUENT_JOBS exports. Fills in ok, csv and error on each
+    to a shared pool of FLUENT_JOBS exports. Failed designs are tried again, up to
+    WB_ATTEMPTS times in all, on a fresh copy of the project. Fills in ok, csv and error on each
     candidate. solve = False stops at the mesh, solve = True runs the full CFD.
     """
     if solve:
         component, suffixes = "Solution", SOLVED_SUFFIXES
     else:
         component, suffixes = MESH_COMPONENT, MESH_SUFFIXES[MESH_COMPONENT]
-    n = max(1, min(sessions or WB_SESSIONS, len(cands)))
+    todo = list(cands)
+    for attempt in range(1, WB_ATTEMPTS + 1):
+        if attempt > 1:
+            print(f"[ansys] trying {len(todo)} failed design(s) again: "
+                  + "; ".join(f"{c.id} ({c.error[:120]})" for c in todo))
+        _one_round(todo, batch_dir if attempt == 1 else batch_dir / f"retry{attempt - 1}",
+                   component, suffixes, solve, sessions or WB_SESSIONS)
+        todo = [c for c in todo if not c.ok]
+        if not todo:
+            break
+
+
+def _one_round(cands: list[Candidate], batch_dir: Path, component: str, suffixes: tuple[str, ...],
+               solve: bool, sessions: int) -> None:
+    "Every candidate once, through parallel Workbench sessions and the Fluent exports"
+    n = max(1, min(sessions, len(cands)))
     projects = session_projects(n)
+    shutil.rmtree(SESSION_ROOT / "geometry.lock", ignore_errors = True) # left by a stopped run
     groups = [cands[k::n] for k in range(n)]
 
     lock = threading.Lock()
-    with cf.ThreadPoolExecutor(max_workers = FLUENT_JOBS) as exports:
-        futures: list[cf.Future] = []
+    finished = threading.Event()
 
-        def submit(c: Candidate) -> None:
-            with lock:
-                futures.append(exports.submit(export_one, c, solve, suffixes))
-
-        def session(k: int) -> None:
+    def watch_windows() -> None:
+        while not finished.wait(POLL_SECONDS):
             try:
-                run_workbench(groups[k], batch_dir / f"wb{k}", component, suffixes,
-                              project = projects[k], on_done = submit,
-                              label = f" session {k}" if n > 1 else "")
-            except Exception as exc: # noqa: BLE001, the other sessions carry on
-                for c in groups[k]:
-                    if not c.ok and not c.error:
-                        c.error = f"Workbench session {k}: {exc}"
+                closed = close_crash_windows()
+            except Exception as exc: # noqa: BLE001, the stall limit still applies
+                print(f"[ansys] cannot look for crash windows: {exc}")
+                return
+            if closed:
+                print(f"[ansys] closed {closed} Ansys crash window(s) at {time.strftime('%H:%M:%S')}")
 
-        with cf.ThreadPoolExecutor(max_workers = n) as wb:
-            list(wb.map(session, range(n)))
-        for f in list(futures):
-            f.result()
+    watcher = threading.Thread(target = watch_windows, daemon = True)
+    watcher.start()
+    try:
+        with cf.ThreadPoolExecutor(max_workers = FLUENT_JOBS) as exports:
+            futures: list[cf.Future] = []
+
+            def submit(c: Candidate) -> None:
+                with lock:
+                    futures.append(exports.submit(export_one, c, solve, suffixes))
+
+            def session(k: int) -> None:
+                try:
+                    run_workbench(groups[k], batch_dir / f"wb{k}", component, suffixes,
+                                  project = projects[k], on_done = submit,
+                                  label = f" session {k}" if n > 1 else "")
+                except Exception as exc: # noqa: BLE001, the other sessions carry on
+                    for c in groups[k]:
+                        if not c.ok and not c.error:
+                            c.error = f"Workbench session {k}: {exc}"
+                if any(c.error.startswith("Workbench") for c in groups[k]):
+                    discard_copy(projects[k])
+
+            with cf.ThreadPoolExecutor(max_workers = n) as wb:
+                list(wb.map(session, range(n)))
+            for f in list(futures):
+                f.result()
+    finally:
+        finished.set()
+        watcher.join()

@@ -3,8 +3,8 @@
 #     RunWB2.exe -B -R <this file>
 # IronPython 2.7: no f-strings, no pathlib.
 #
-# For each candidate: set the parameters on design point 0, update one component
-# of the Fluent system (Mesh for the optimisation, Solution for verification),
+# For each candidate: set the parameters on design point 0, update the geometry,
+# update one component (Mesh for the optimisation, Solution for verification),
 # then copy every mesh, case or data file that the update wrote into the
 # candidate's own folder. The project is never saved, so the retained DOE design
 # points are not touched. Only dp0's working files are overwritten.
@@ -42,6 +42,39 @@ def new_files(root, suffixes, since):
     return hits
 
 
+def take_lock(path, owner, stale):
+    """Wait for the lock folder shared by all sessions. Making a folder either works or fails, so
+    only one session gets it. A lock older than stale seconds was left by a crashed session"""
+    while True:
+        try:
+            os.mkdir(path)
+            write_json(os.path.join(path, "owner.json"), {"owner": owner})
+            return
+        except EnvironmentError:
+            pass
+        try:
+            if time.time() - os.path.getmtime(path) > stale:
+                shutil.rmtree(path, True)
+                continue
+        except EnvironmentError:
+            pass # released in the meantime
+        time.sleep(1)
+
+
+def release_lock(path, owner):
+    "Only if it is still ours: a stale lock may have passed to another session"
+    try:
+        g = open(os.path.join(path, "owner.json"))
+        try:
+            mine = json.loads(g.read())["owner"] == owner
+        finally:
+            g.close()
+        if mine:
+            shutil.rmtree(path, True)
+    except Exception:
+        pass
+
+
 f = open(REQUEST)
 req = json.loads(f.read())
 f.close()
@@ -57,6 +90,8 @@ try:
     system = GetSystem(Name=req["system"])
     step = "getting component " + req["component"]
     component = system.GetComponent(Name=req["component"])
+    step = "getting the Geometry component of system " + req["geometry_system"]
+    geometry = GetSystem(Name=req["geometry_system"]).GetComponent(Name="Geometry")
 except Exception:
     write_json(req["done"], {"finished": False, "step": step, "error": traceback.format_exc()})
     raise
@@ -72,6 +107,14 @@ for cand in req["candidates"]:
             dp.SetParameterExpression(Parameter=Parameters.GetParameter(Name=pair[0]),
                                       Expression=pair[1])
         since = time.time()
+        # sessions rebuilding the geometry at the same moment crashed AnsysWBU, so they take turns
+        take_lock(req["lock"], req["owner"], req["lock_stale"])
+        status["lock_wait"] = time.time() - since
+        try:
+            geometry.Update(AllDependencies=True)
+        finally:
+            release_lock(req["lock"], req["owner"])
+        status["geometry_seconds"] = time.time() - since - status["lock_wait"]
         component.Update(AllDependencies=True)
         files = new_files(watch, req["suffixes"], since)
         if not files:
