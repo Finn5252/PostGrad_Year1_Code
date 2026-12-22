@@ -1,12 +1,15 @@
 """Surrogate-assisted GA for the hydrofoil section with the highest Cl / Cd,p.
 
     python optimise.py check-dp 2859   mesh one DOE design again and compare with its training case
+    python optimise.py bench 1 2 4     time four DOE designs meshed with 1, 2 and 4 Workbench sessions
     python optimise.py doe-best        CFD Cl / Cd,p of every DOE case, the baseline to beat
     python optimise.py run --seed 0    the GA; run it again after a crash and it resumes
     python optimise.py verify          full CFD on the best GA designs and the best DOE design
 
-Each candidate is meshed by the Workbench project (no solve), exported cell-centred
-by Fluent, and scored by the GATv2 surrogate in settings.RUN_DIR.
+Each candidate is meshed by the Workbench project (no solve), exported cell-centred by
+Fluent and scored by the GATv2 surrogate in settings.RUN_DIR. A generation is shared
+between ansys_pipeline.WB_SESSIONS Workbench sessions running side by side. verify
+meshes and solves the best designs in Workbench.
 """
 
 # libraries
@@ -113,8 +116,26 @@ def _parse(r: dict) -> dict:
     return out
 
 
+def _blank(id_: str, gen: int, design: dict, error: str = "") -> dict:
+    return {"id": id_, "gen": gen, **design, "V_in": V_IN, "ok": False,
+            "Cl": float("nan"), "Cdp": float("nan"), "L_Dp": float("nan"),
+            "panels_matched": float("nan"), "n_cells": 0, "wb_seconds": float("nan"),
+            "error": error}
+
+
+def _judge(row: dict, s: dict) -> None:
+    "Accept a score only if the mesh and the integration behaved"
+    row.update(s)
+    if s["panels_matched"] < MIN_PANELS_MATCHED:
+        row["error"] = f"only {s['panels_matched']:.1%} of the outline matched to cells"
+    elif not np.isfinite(s["L_Dp"]):
+        row["error"] = f"pressure drag {s['Cdp']:.3g} is not positive"
+    else:
+        row["ok"] = True
+
+
 def evaluate(sur, designs: list[dict], batch_dir: Path, gen: int, log: EvalLog) -> list[dict]:
-    "Surrogate results for every design, meshing only those not evaluated before"
+    "Surrogate results for every design, scoring only those not evaluated before"
     todo, seen = [], set()
     for d in designs:
         if d not in log and key(d) not in seen:
@@ -126,20 +147,11 @@ def evaluate(sur, designs: list[dict], batch_dir: Path, gen: int, log: EvalLog) 
                            design = d, v_in = V_IN) for k, d in enumerate(todo)]
         MESHER(cands, batch_dir)
         for c in cands:
-            row = {"id": c.id, "gen": gen, **c.design, "V_in": c.v_in, "ok": False,
-                   "Cl": float("nan"), "Cdp": float("nan"), "L_Dp": float("nan"),
-                   "panels_matched": float("nan"), "n_cells": 0,
-                   "wb_seconds": c.wb_seconds, "error": c.error}
+            row = _blank(c.id, gen, c.design, c.error)
+            row["wb_seconds"] = c.wb_seconds
             if c.ok and c.csv is not None:
                 try:
-                    s = score_csv(sur, c.csv, c.design, c.v_in)
-                    row.update(s)
-                    if s["panels_matched"] < MIN_PANELS_MATCHED:
-                        row["error"] = f"only {s['panels_matched']:.1%} of the outline matched to cells"
-                    elif not np.isfinite(s["L_Dp"]):
-                        row["error"] = f"pressure drag {s['Cdp']:.3g} is not positive"
-                    else:
-                        row["ok"] = True
+                    _judge(row, score_csv(sur, c.csv, c.design, c.v_in))
                 except Exception as exc: # noqa: BLE001
                     row["error"] = f"scoring: {exc}"
             log.add(row)
@@ -293,6 +305,51 @@ def check_dp(dp_id: int) -> None:
     store.close()
 
 
+BENCH_DPS = (2941, 2686, 3193, 2859) # designs check-dp has already been run on
+
+
+def bench(session_counts: list[int]) -> None:
+    "Mesh BENCH_DPS with each number of Workbench sessions, to see how far parallel sessions pay"
+    sur = load_surrogate()
+    store, cfg = _store()
+    designs = {}
+    for dp in BENCH_DPS:
+        where = np.nonzero(store.dp_ids == dp)[0]
+        if where.size == 0:
+            raise SystemExit(f"dp {dp} is not in {cfg.h5_path}")
+        s = dict(zip(cfg.scalar_columns, store.raw_case(int(where[0]))[2]))
+        designs[dp] = ({n: float(s[n]) for n in DESIGN_VARS}, float(s["V_in"]))
+    store.close()
+
+    results = []
+    for n in session_counts:
+        batch = OPT_DIR / f"bench_{n}sessions"
+        shutil.rmtree(batch, ignore_errors = True)
+        cands = [Candidate(id = f"dp{dp}", folder = batch / f"dp{dp}", design = d, v_in = v)
+                 for dp, (d, v) in designs.items()]
+        t0 = time.time()
+        MESHER(cands, batch, sessions = n)
+        minutes = (time.time() - t0) / 60
+        ratios = []
+        for c in cands:
+            if c.ok and c.csv is not None:
+                ratios.append(f"{c.id} {score_csv(sur, c.csv, c.design, c.v_in)['L_Dp']:.1f}")
+            else:
+                ratios.append(f"{c.id} failed: {c.error}")
+        wb = [c.wb_seconds for c in cands if np.isfinite(c.wb_seconds)]
+        results.append((n, minutes, float(np.mean(wb)) if wb else float("nan"),
+                        sum(c.ok for c in cands)))
+        print(f"[bench] {n} session(s): {minutes:.1f} min for {len(cands)} designs, "
+              f"Workbench {np.mean(wb) if wb else float('nan'):.0f} s per design. " + "; ".join(ratios))
+
+    print(f"\n  {'sessions':>8} {'minutes':>8} {'s/design in WB':>15} {'ok':>4} {'speed-up':>9}")
+    base = results[0][1]
+    for n, minutes, wb, ok in results:
+        print(f"  {n:>8} {minutes:8.1f} {wb:15.0f} {ok:>4} {base / minutes:8.2f}x")
+    print(f"  ({results[0][0]} session(s) is the baseline; a session count is worth it while the "
+          f"speed-up keeps rising)")
+
+
 def doe_best() -> None:
     "CFD Cl / Cd,p of every case in the training file, integrated as for the surrogate"
     store, cfg = _store()
@@ -351,10 +408,19 @@ def verify() -> None:
         print(f"[verify] {doe_path.name} missing, run doe-best to include the DOE baseline")
 
     sur = load_surrogate()
+    # what the GA saw: the surrogate on the mesh it was given during the run
+    seen = {}
+    for path in sorted(OPT_DIR.glob("seed*/evaluations.csv")):
+        for r in EvalLog(path).rows.values():
+            if r["ok"]:
+                seen[key(r)] = r["L_Dp"]
+    ga_pred = {c.id: seen.get(key(c.design), float("nan")) for c in cands}
+
     MESHER(cands, OPT_DIR / "verify", solve = True)
     out = []
     for c in cands:
-        row = {"id": c.id, **c.design, "V_in": c.v_in, "ok": c.ok, "error": c.error}
+        row = {"id": c.id, **c.design, "V_in": c.v_in, "ok": c.ok, "error": c.error,
+               "L_Dp_ga": ga_pred[c.id]}
         if c.ok:
             nodes, targets, _ = read_case(c.csv)
             cfd = cfd_coefficients(nodes, targets[:, 0], c.design, c.v_in, crop = sur.crop)
@@ -371,12 +437,13 @@ def verify() -> None:
         w.writeheader()
         w.writerows(out)
     print(f"[verify] -> {path}")
+    print(f"  {'':<10} {'GA run':>8} {'solved mesh':>12} {'CFD':>9}   Cl/Cd,p")
     for r in out:
         if r["ok"]:
-            print(f"  {r['id']:<10} predicted {r['L_Dp_pred']:8.2f}  CFD {r['L_Dp_cfd']:8.2f}  "
-                  f"({r['L_Dp_error_pct']:+.1f}%)")
+            print(f"  {r['id']:<10} {r['L_Dp_ga']:8.2f} {r['L_Dp_pred']:12.2f} {r['L_Dp_cfd']:9.2f}  "
+                  f"(surrogate {r['L_Dp_error_pct']:+.1f}% vs CFD)")
         else:
-            print(f"  {r['id']:<10} failed: {r['error']}")
+            print(f"  {r['id']:<10} {r['L_Dp_ga']:8.2f}  failed: {r['error']}")
 
 
 def main() -> None:
@@ -387,6 +454,8 @@ def main() -> None:
     p_run.add_argument("--seed", type = int, default = 0)
     p_chk = sub.add_parser("check-dp")
     p_chk.add_argument("dp_id", type = int)
+    p_bench = sub.add_parser("bench")
+    p_bench.add_argument("sessions", type = int, nargs = "+")
     sub.add_parser("doe-best")
     sub.add_parser("verify")
     args = ap.parse_args()
@@ -395,6 +464,8 @@ def main() -> None:
         run(args.seed)
     elif args.cmd == "check-dp":
         check_dp(args.dp_id)
+    elif args.cmd == "bench":
+        bench(args.sessions)
     elif args.cmd == "doe-best":
         doe_best()
     else:

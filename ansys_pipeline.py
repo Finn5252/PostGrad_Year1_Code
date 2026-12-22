@@ -5,7 +5,9 @@ from __future__ import annotations
 import concurrent.futures as cf
 import json
 import re
+import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,8 +18,12 @@ from pack_h5 import CSV_HEADER, read_header
 
 RUNWB2 = Path(r"C:\Program Files\ANSYS Inc\v252\Framework\bin\Win64\RunWB2.exe")
 FLUENT = Path(r"C:\Program Files\ANSYS Inc\v252\fluent\ntbin\win64\fluent.exe")
-# SET THIS: the project whose DOE produced the training data. Its retained design points are not changed
-WB_PROJECT = Path(r"C:\Users\26664984\Documents\Masters\Simulations\revision 3\Beckert_Finn_Simulations.wbpj")
+# SET THIS: a lean copy of the DOE project, with only design point 0 (File > Save As, delete the
+# other design points, save). Each session works on its own copy of it, so it is never changed itself
+WB_PROJECT = Path(r"C:\Users\26664984\Documents\Masters\Simulations\hydrofoil_lean\hydrofoil_lean.wbpj")
+WB_SESSIONS = 4 # Workbench sessions meshing side by side. About 2.5 GB of RAM each
+SESSION_ROOT = WB_PROJECT.parent / "sessions" # the per-session copies, made on first use
+MAX_PROJECT_GB = 2.0 # refuse to copy a bigger project: it is probably the full DOE project
 
 # The project has a Geometry system (Geom), a standalone Mesh system (SYS) and a Fluent
 # system (FLU) holding only Setup and Solution. Each cell is updated through its own system
@@ -33,9 +39,10 @@ SOLVED_SUFFIXES = (".cas.h5", ".cas", ".cas.gz", ".dat.h5", ".dat", ".dat.gz")
 
 FLUENT_DIMENSION = "2ddp" # must match the DOE solves
 FLUENT_THREADS = 1
-FLUENT_JOBS = 3 # concurrent Fluent sessions, one licence seat each
+FLUENT_JOBS = 3 # concurrent Fluent exports, shared by all sessions
 FLUENT_TIMEOUT = 1800 # seconds per export
-WB_TIMEOUT = 6 * 3600 # seconds for one batch of candidates
+WB_TIMEOUT = 6 * 3600 # seconds for one session's share of a batch
+POLL_SECONDS = 5 # how often a running session is checked for finished candidates
 
 TEMPLATE = Path(__file__).with_name("workbench_template.wbjn")
 
@@ -91,11 +98,67 @@ def expressions(design: dict, v_in: float) -> list[list[str]]:
 
 # Workbench
 
-def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
-                  suffixes: tuple[str, ...]) -> None:
-    "Update the given component once per candidate, in one Workbench session"
+def _folder_gb(folder: Path) -> float:
+    return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file()) / 1e9
+
+
+def session_projects(n: int) -> list[Path]:
+    """n copies of WB_PROJECT, one per Workbench session, since two sessions cannot open one project.
+
+    A copy is made again when WB_PROJECT has been saved since, so a change to the lean
+    project reaches every session.
+    """
     if not WB_PROJECT.exists():
         raise FileNotFoundError(f"Workbench project not found: {WB_PROJECT}. Set WB_PROJECT")
+    files = WB_PROJECT.with_name(WB_PROJECT.stem + "_files")
+    size = _folder_gb(files) if files.exists() else 0.0
+    if size > MAX_PROJECT_GB:
+        raise SystemExit(f"{files} holds {size:.1f} GB. Point WB_PROJECT at a lean copy with only "
+                         f"design point 0 (or raise MAX_PROJECT_GB)")
+    stamp = WB_PROJECT.stat().st_mtime
+    out = []
+    for k in range(n):
+        dest = SESSION_ROOT / f"s{k}"
+        proj = dest / WB_PROJECT.name
+        marker = dest / "copied_from.json"
+        fresh = (marker.exists() and proj.exists()
+                 and json.loads(marker.read_text()).get("mtime") == stamp)
+        if not fresh:
+            print(f"[ansys] copying {WB_PROJECT.name} for session {k}")
+            shutil.rmtree(dest, ignore_errors = True)
+            dest.mkdir(parents = True)
+            shutil.copy2(WB_PROJECT, proj)
+            if files.exists():
+                # a lock left by an open or crashed Workbench would stop the copy opening
+                shutil.copytree(files, dest / files.name,
+                                ignore = shutil.ignore_patterns("*.lock", ".lock*", "*.lck"))
+            marker.write_text(json.dumps({"source": str(WB_PROJECT), "mtime": stamp}))
+        out.append(proj)
+    return out
+
+
+def _read_status(c: Candidate, fallback: str) -> None:
+    status_path = c.folder / "wb_status.json"
+    if not status_path.exists():
+        c.ok, c.error = False, fallback
+        return
+    status = json.loads(status_path.read_text())
+    c.ok = bool(status.get("ok"))
+    c.wb_seconds = float(status.get("seconds", float("nan")))
+    if not c.ok:
+        c.error = "Workbench: " + status.get("error", "unknown error").strip().splitlines()[-1]
+
+
+def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
+                  suffixes: tuple[str, ...], project: Path = WB_PROJECT,
+                  on_done = None, label: str = "") -> None:
+    """Update the given component once per candidate, in one Workbench session on project.
+
+    on_done(candidate) is called as each candidate finishes, while the session carries
+    on with the next, so its Fluent export can start straight away.
+    """
+    if not project.exists():
+        raise FileNotFoundError(f"Workbench project not found: {project}. Set WB_PROJECT")
     if not RUNWB2.exists():
         raise FileNotFoundError(f"RunWB2.exe not found: {RUNWB2}")
     batch_dir.mkdir(parents = True, exist_ok = True)
@@ -106,7 +169,7 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
     done = batch_dir / "wb_done.json"
     done.unlink(missing_ok = True)
     request = {
-        "project": str(WB_PROJECT),
+        "project": str(project),
         "system": COMPONENT_SYSTEM[component],
         "component": component,
         "suffixes": list(suffixes),
@@ -121,17 +184,33 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
                        encoding = "utf-8")
 
     log_path = batch_dir / "wb_log.txt"
-    print(f"[ansys] Workbench: {len(cands)} candidate(s), {component} update, log {log_path}")
+    print(f"[ansys] Workbench{label}: {len(cands)} candidate(s), {component} update, log {log_path}")
     timed_out = False
     t0 = time.time()
+    reported: set[str] = set()
+
+    def report_finished() -> None:
+        for c in cands:
+            if c.id not in reported and (c.folder / "wb_status.json").exists():
+                reported.add(c.id)
+                _read_status(c, "")
+                if on_done is not None:
+                    on_done(c)
+
     with open(log_path, "w", encoding = "utf-8", errors = "replace") as log:
-        try:
-            proc = subprocess.run([str(RUNWB2), "-B", "-R", str(journal)], cwd = batch_dir,
-                                  stdout = log, stderr = subprocess.STDOUT, timeout = WB_TIMEOUT)
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out, rc = True, None # candidates without a status file are reported as failed below
-    print(f"[ansys] Workbench finished in {(time.time() - t0) / 60:.1f} min (exit code {rc})")
+        proc = subprocess.Popen(wb_command(journal), cwd = batch_dir,
+                                stdout = log, stderr = subprocess.STDOUT)
+        while proc.poll() is None:
+            if time.time() - t0 > WB_TIMEOUT:
+                proc.kill()
+                proc.wait()
+                timed_out = True # candidates without a status file are reported as failed below
+                break
+            time.sleep(POLL_SECONDS)
+            report_finished()
+        rc = None if timed_out else proc.returncode
+    report_finished()
+    print(f"[ansys] Workbench{label} finished in {(time.time() - t0) / 60:.1f} min (exit code {rc})")
 
     # why no candidate was attempted, if Workbench stopped before its loop
     startup = ""
@@ -144,19 +223,17 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
     else:
         startup = (f"Workbench exited (code {rc}) without running the journal to the end; "
                    f"see {log_path} and {journal}")
-    if startup and not any((c.folder / "wb_status.json").exists() for c in cands):
-        print(f"[ansys] {startup}")
+    if startup and not reported:
+        print(f"[ansys]{label} {startup}")
 
     for c in cands:
-        status_path = c.folder / "wb_status.json"
-        if not status_path.exists():
-            c.ok, c.error = False, startup or f"Workbench wrote no status, see {log_path}"
-            continue
-        status = json.loads(status_path.read_text())
-        c.ok = bool(status.get("ok"))
-        c.wb_seconds = float(status.get("seconds", float("nan")))
-        if not c.ok:
-            c.error = "Workbench: " + status.get("error", "unknown error").strip().splitlines()[-1]
+        if c.id not in reported:
+            _read_status(c, startup or f"Workbench wrote no status, see {log_path}")
+
+
+def wb_command(journal: Path) -> list[str]:
+    "The batch command line, replaceable in tests"
+    return [str(RUNWB2), "-B", "-R", str(journal)]
 
 
 # Fluent
@@ -230,34 +307,58 @@ def export_cells(case: Path, data: Path | None, out_csv: Path) -> None:
         raise RuntimeError(f"export header {header}, expected {CSV_HEADER}")
 
 
-def export_all(cands: list[Candidate], solved: bool, suffixes: tuple[str, ...]) -> None:
-    "Fluent exports for every candidate Workbench finished, FLUENT_JOBS at a time"
-    def one(c: Candidate) -> None:
-        try:
-            if solved:
-                case, data = pair_case_and_data(c.folder)
-            else:
-                case, data = mesh_file(c.folder, suffixes), None
-            out = c.folder / "cells.csv"
-            export_cells(case, data, out)
-            c.csv = out
-        except Exception as exc: # noqa: BLE001, one failed design must not stop the generation
-            c.ok, c.error = False, f"Fluent: {exc}"
-
-    todo = [c for c in cands if c.ok]
-    with cf.ThreadPoolExecutor(max_workers = FLUENT_JOBS) as pool:
-        list(pool.map(one, todo))
+def export_one(c: Candidate, solved: bool, suffixes: tuple[str, ...]) -> None:
+    "The Fluent export of one candidate Workbench finished"
+    if not c.ok:
+        return
+    try:
+        if solved:
+            case, data = pair_case_and_data(c.folder)
+        else:
+            case, data = mesh_file(c.folder, suffixes), None
+        out = c.folder / "cells.csv"
+        export_cells(case, data, out)
+        c.csv = out
+    except Exception as exc: # noqa: BLE001, one failed design must not stop the generation
+        c.ok, c.error = False, f"Fluent: {exc}"
 
 
-def mesh_and_export(cands: list[Candidate], batch_dir: Path, solve: bool = False) -> None:
+def mesh_and_export(cands: list[Candidate], batch_dir: Path, solve: bool = False,
+                    sessions: int | None = None) -> None:
     """Workbench then Fluent for a batch of candidates.
 
-    Fills in ok, csv and error on each candidate. solve = False stops at the mesh,
-    solve = True runs the full CFD for verification.
+    The candidates are dealt round-robin to up to WB_SESSIONS Workbench sessions running
+    at once, each on its own copy of the project. Each finished candidate goes straight
+    to a shared pool of FLUENT_JOBS exports. Fills in ok, csv and error on each
+    candidate. solve = False stops at the mesh, solve = True runs the full CFD.
     """
     if solve:
         component, suffixes = "Solution", SOLVED_SUFFIXES
     else:
         component, suffixes = MESH_COMPONENT, MESH_SUFFIXES[MESH_COMPONENT]
-    run_workbench(cands, batch_dir, component, suffixes)
-    export_all(cands, solve, suffixes)
+    n = max(1, min(sessions or WB_SESSIONS, len(cands)))
+    projects = session_projects(n)
+    groups = [cands[k::n] for k in range(n)]
+
+    lock = threading.Lock()
+    with cf.ThreadPoolExecutor(max_workers = FLUENT_JOBS) as exports:
+        futures: list[cf.Future] = []
+
+        def submit(c: Candidate) -> None:
+            with lock:
+                futures.append(exports.submit(export_one, c, solve, suffixes))
+
+        def session(k: int) -> None:
+            try:
+                run_workbench(groups[k], batch_dir / f"wb{k}", component, suffixes,
+                              project = projects[k], on_done = submit,
+                              label = f" session {k}" if n > 1 else "")
+            except Exception as exc: # noqa: BLE001, the other sessions carry on
+                for c in groups[k]:
+                    if not c.ok and not c.error:
+                        c.error = f"Workbench session {k}: {exc}"
+
+        with cf.ThreadPoolExecutor(max_workers = n) as wb:
+            list(wb.map(session, range(n)))
+        for f in list(futures):
+            f.result()
