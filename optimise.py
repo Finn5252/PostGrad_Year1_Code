@@ -4,13 +4,14 @@
     python optimise.py bench 1 2 4     time four DOE designs meshed with 1, 2 and 4 Workbench sessions
     python optimise.py doe-best        CFD Cl / Cd,p of every DOE case, the baseline to beat
     python optimise.py run --seed 0    the GA; run it again after a crash and it resumes
-    python optimise.py verify          full CFD on the best GA designs and the best DOE design
+    python optimise.py verify          full CFD on the best GA designs
     python optimise.py compare-models  every trained model against the CFD that verify solved
 
 Each candidate is meshed by the Workbench project (no solve), exported cell-centred by
-Fluent and scored by the GATv2 surrogate in settings.RUN_DIR. A generation is shared
-between ansys_pipeline.WB_SESSIONS Workbench sessions running side by side. verify
-meshes and solves the best designs in Workbench.
+Fluent and scored by the GATv2 surrogate in settings.RUN_DIR, whose drag is checked
+against a quadratic fitted to the training CFD (needs doe-best to have been run). A
+generation is shared between ansys_pipeline.WB_SESSIONS Workbench sessions running side
+by side. verify meshes and solves the best designs in Workbench.
 """
 
 # libraries
@@ -35,13 +36,21 @@ from settings import RUN_DIR
 
 # settings
 
-OPT_DIR = RUN_DIR / "optimisation"
+# "optimisation" holds the first run, which had no drag check. Kept, as it is part of the study
+OPT_DIR = RUN_DIR / "optimisation_checked"
+DOE_FILE = RUN_DIR / "optimisation" / "doe_cfd.csv" # written by doe-best
 V_IN = 10.0 # m/s, fixed for the optimisation
 
 # the DOE ranges of Table 2, so the search stays inside the training envelope
 BOUNDS = {"m": (0.0, 0.04), "p": (0.3, 0.4), "t": (0.08, 0.24), "AoA": (0.0, 5.0)}
 # designs are rounded to these decimals before meshing, so near-identical designs share one mesh
 DECIMALS = {"m": 4, "p": 3, "t": 4, "AoA": 2}
+
+# Pressure drag is checked against a quadratic fitted to the CFD of the training cases (DragTrend).
+# A prediction below this fraction of the quadratic is replaced by the quadratic. In the first run
+# the GA exploited false near-zero drag. 0.816 is the 2.5th percentile of surrogate / quadratic over
+# the 120 test cases, so an ordinary prediction is rarely touched
+DRAG_FLOOR = 0.816
 
 POP_SIZE = 40
 N_GEN = 50 # at most
@@ -52,7 +61,8 @@ PM_PROB_VAR, PM_ETA = 0.25, 20 # per-variable mutation probability, 1 / n_var
 
 KEEP_FILES = False # keep each candidate's mesh and CSV. They are large and verify re-meshes anyway
 
-TOP_K = 5 # distinct GA designs sent to full CFD by verify
+TOP_K = 3 # distinct GA designs sent to full CFD by verify
+VERIFY_DOE = False # solve the best DOE design again too. The first run did: dp 2941, Cl/Cdp 223.4 at 10 m/s
 MIN_SEPARATION = 0.05 # in bounds-normalised units, so the top K are not one design repeated
 
 # the trained models compare-models scores, beside the one in RUN_DIR
@@ -66,7 +76,7 @@ MODEL_DIRS = {
 MESHER = ansys_pipeline.mesh_and_export
 
 FIELDS = ["id", "gen", *DESIGN_VARS, "V_in", "ok", "Cl", "Cdp", "L_Dp", "panels_matched",
-          "n_cells", "wb_seconds", "error"]
+          "n_cells", "wb_seconds", "Cdp_surrogate", "Cdp_trend", "replaced", "error"]
 
 
 def snap(x: np.ndarray) -> np.ndarray:
@@ -116,9 +126,11 @@ class EvalLog:
 
 def _parse(r: dict) -> dict:
     out = dict(r)
-    for name in (*DESIGN_VARS, "V_in", "Cl", "Cdp", "L_Dp", "panels_matched", "wb_seconds"):
+    for name in (*DESIGN_VARS, "V_in", "Cl", "Cdp", "L_Dp", "panels_matched", "wb_seconds",
+                 "Cdp_surrogate", "Cdp_trend"):
         out[name] = float(r[name]) if r.get(name) not in (None, "") else float("nan")
     out["ok"] = r["ok"] == "True"
+    out["replaced"] = r.get("replaced") == "True"
     out["gen"] = int(r["gen"])
     out["n_cells"] = int(r["n_cells"]) if r.get("n_cells") else 0
     return out
@@ -128,21 +140,54 @@ def _blank(id_: str, gen: int, design: dict, error: str = "") -> dict:
     return {"id": id_, "gen": gen, **design, "V_in": V_IN, "ok": False,
             "Cl": float("nan"), "Cdp": float("nan"), "L_Dp": float("nan"),
             "panels_matched": float("nan"), "n_cells": 0, "wb_seconds": float("nan"),
+            "Cdp_surrogate": float("nan"), "Cdp_trend": float("nan"), "replaced": False,
             "error": error}
 
 
-def _judge(row: dict, s: dict) -> None:
-    "Accept a score only if the mesh and the integration behaved"
+class DragTrend:
+    "Quadratic response surface of the CFD pressure drag of the cases the surrogate was trained on"
+
+    def __init__(self) -> None:
+        from data import _split_indices
+        if not DOE_FILE.exists():
+            raise SystemExit(f"{DOE_FILE} missing, run doe-best first")
+        store, cfg = _store()
+        train = _split_indices(store.n_cases, cfg.split_fractions, cfg.split_seed)[0]
+        ids = {int(i) for i in np.asarray(store.dp_ids)[train]}
+        store.close()
+        with DOE_FILE.open(newline = "") as f:
+            rows = [r for r in csv.DictReader(f) if int(r["dp_id"]) in ids]
+        if len(rows) != len(ids):
+            raise SystemExit(f"{DOE_FILE} has {len(rows)} of the {len(ids)} training cases, run doe-best again")
+        X = np.array([[float(r[n]) for n in (*DESIGN_VARS, "V_in")] for r in rows])
+        self.lo, self.span = X.min(axis = 0), np.ptp(X, axis = 0)
+        self.coef = np.linalg.lstsq(self._terms(X), np.array([float(r["Cdp"]) for r in rows]), rcond = None)[0]
+
+    def _terms(self, X: np.ndarray) -> np.ndarray:
+        U = (np.atleast_2d(X) - self.lo) / self.span
+        n = U.shape[1]
+        return np.column_stack([np.ones(len(U)), U] + [U[:, i] * U[:, j] for i in range(n) for j in range(i, n)])
+
+    def __call__(self, design: dict, v_in: float) -> float:
+        return float((self._terms(np.array([*(design[n] for n in DESIGN_VARS), v_in])) @ self.coef)[0])
+
+
+def _judge(row: dict, s: dict, trend: float) -> None:
+    "Accept a score only if the mesh and the integration behaved, with implausibly low drag replaced"
     row.update(s)
+    row["Cdp_surrogate"], row["Cdp_trend"] = s["Cdp"], trend
+    if np.isfinite(s["Cdp"]) and s["Cdp"] < DRAG_FLOOR * trend:
+        row["Cdp"], row["L_Dp"], row["replaced"] = trend, s["Cl"] / trend, True
     if s["panels_matched"] < MIN_PANELS_MATCHED:
         row["error"] = f"only {s['panels_matched']:.1%} of the outline matched to cells"
-    elif not np.isfinite(s["L_Dp"]):
-        row["error"] = f"pressure drag {s['Cdp']:.3g} is not positive"
+    elif not np.isfinite(row["L_Dp"]):
+        row["error"] = f"pressure drag {row['Cdp']:.3g} is not usable"
     else:
         row["ok"] = True
 
 
-def evaluate(sur, designs: list[dict], batch_dir: Path, gen: int, log: EvalLog) -> list[dict]:
+def evaluate(sur, designs: list[dict], batch_dir: Path, gen: int, log: EvalLog,
+             trend: DragTrend) -> list[dict]:
     "Surrogate results for every design, scoring only those not evaluated before"
     todo, seen = [], set()
     for d in designs:
@@ -159,7 +204,7 @@ def evaluate(sur, designs: list[dict], batch_dir: Path, gen: int, log: EvalLog) 
             row["wb_seconds"] = c.wb_seconds
             if c.ok and c.csv is not None:
                 try:
-                    _judge(row, score_csv(sur, c.csv, c.design, c.v_in))
+                    _judge(row, score_csv(sur, c.csv, c.design, c.v_in), trend(c.design, c.v_in))
                 except Exception as exc: # noqa: BLE001
                     row["error"] = f"scoring: {exc}"
             log.add(row)
@@ -191,6 +236,7 @@ def run(seed: int) -> None:
         "pop_size": POP_SIZE, "n_gen": N_GEN, "patience": PATIENCE, "rel_tol": REL_TOL,
         "sbx": {"prob": SBX_PROB, "eta": SBX_ETA},
         "pm": {"prob": 1.0, "prob_var": PM_PROB_VAR, "eta": PM_ETA},
+        "drag_check": {"trend": "quadratic", "floor": DRAG_FLOOR},
         "min_panels_matched": MIN_PANELS_MATCHED, "run_dir": str(RUN_DIR),
         "mesh_component": ansys_pipeline.MESH_COMPONENT,
     }
@@ -202,6 +248,7 @@ def run(seed: int) -> None:
     history_path.unlink(missing_ok = True) # rewritten by the replay
 
     sur = load_surrogate()
+    trend = DragTrend()
     log = EvalLog(out / "evaluations.csv")
     if log.rows:
         print(f"[opt] resuming seed {seed}: {len(log.rows)} designs already evaluated")
@@ -222,9 +269,10 @@ def run(seed: int) -> None:
         pop = algorithm.ask()
         X = snap(pop.get("X"))
         pop.set("X", X)
-        rows = evaluate(sur, [as_design(x) for x in X], out / f"gen{gen:03d}", gen, log)
+        rows = evaluate(sur, [as_design(x) for x in X], out / f"gen{gen:03d}", gen, log, trend)
 
         ok = np.array([r["ok"] for r in rows])
+        replaced = sum(r["replaced"] for r in rows)
         ratio = np.array([r["L_Dp"] if r["ok"] else 0.0 for r in rows])
         # minimised, so the ratio enters negated. A failed design is infeasible rather than given a made-up value
         F = -ratio[:, None]
@@ -233,17 +281,23 @@ def run(seed: int) -> None:
         algorithm.tell(infills = pop)
 
         best = algorithm.opt[0]
-        best_ratio = -float(best.F[0]) if best.feasible[0] else float("nan")
+        best_ratio = -float(best.F[0]) if best.FEAS[0] else float("nan")
         best_hist.append(best_ratio)
+        best_row = log[as_design(best.X)]
+        best_replaced = bool(best_row["replaced"])
+        # near DRAG_FLOOR, the GA is probably exploiting the margin the check allows
+        best_vs_trend = best_row["Cdp_surrogate"] / best_row["Cdp_trend"]
         _append_history(history_path, {
-            "gen": gen, "n_evals": len(log.rows), "failed": int((~ok).sum()),
+            "gen": gen, "n_evals": sum(r["gen"] <= gen for r in log.rows.values()), "failed": int((~ok).sum()),
+            "drag_replaced": replaced, "best_replaced": best_replaced, "best_drag_vs_trend": best_vs_trend,
             "best_L_Dp": best_ratio, **as_design(best.X),
             "mean_L_Dp": float(ratio[ok].mean()) if ok.any() else float("nan"),
             "minutes": (time.time() - t0) / 60,
         })
         print(f"[opt] seed {seed} gen {gen:>3}: best Cl/Cdp {best_ratio:8.2f} at "
               + ", ".join(f"{k}={v:g}" for k, v in as_design(best.X).items())
-              + f"  ({int((~ok).sum())} failed, {(time.time() - t0) / 60:.1f} min)")
+              + f"  ({int((~ok).sum())} failed, {replaced} drag replaced, best drag {best_vs_trend:.2f}x trend, {(time.time() - t0) / 60:.1f} min)"
+              + ("  [best uses the quadratic's drag]" if best_replaced else ""))
         if PATIENCE and len(best_hist) > PATIENCE:
             old, new = best_hist[-1 - PATIENCE], best_hist[-1]
             if np.isfinite(old) and new <= old * (1 + REL_TOL):
@@ -371,8 +425,8 @@ def doe_best() -> None:
         rows.append({"dp_id": dp_id, **design, "V_in": float(s["V_in"]), **c})
     store.close()
     rows.sort(key = lambda r: -np.nan_to_num(r["L_Dp"], nan = -np.inf))
-    OPT_DIR.mkdir(parents = True, exist_ok = True)
-    path = OPT_DIR / "doe_cfd.csv"
+    path = DOE_FILE
+    path.parent.mkdir(parents = True, exist_ok = True)
     with path.open("w", newline = "") as f:
         w = csv.DictWriter(f, fieldnames = list(rows[0]))
         w.writeheader()
@@ -385,7 +439,7 @@ def doe_best() -> None:
 
 
 def verify() -> None:
-    "Full CFD at V_IN on the top GA designs of every seed and on the best DOE geometry"
+    "Full CFD at V_IN on the top GA designs of every seed, and with VERIFY_DOE on the best DOE geometry"
     rows = []
     for path in sorted(OPT_DIR.glob("seed*/evaluations.csv")):
         rows += [r for r in EvalLog(path).rows.values() if r["ok"]]
@@ -406,14 +460,13 @@ def verify() -> None:
     cands = [Candidate(id = f"ga{k + 1}", folder = OPT_DIR / "verify" / f"ga{k + 1}",
                        design = {n: r[n] for n in DESIGN_VARS}, v_in = V_IN)
              for k, r in enumerate(picked)]
-    doe_path = OPT_DIR / "doe_cfd.csv"
-    if doe_path.exists():
-        with doe_path.open(newline = "") as f:
+    if VERIFY_DOE and not DOE_FILE.exists():
+        raise SystemExit(f"{DOE_FILE} missing, run doe-best first")
+    if VERIFY_DOE:
+        with DOE_FILE.open(newline = "") as f:
             top = next(csv.DictReader(f))
         cands.append(Candidate(id = f"doe_dp{top['dp_id']}", folder = OPT_DIR / "verify" / "doe",
                                design = {n: float(top[n]) for n in DESIGN_VARS}, v_in = V_IN))
-    else:
-        print(f"[verify] {doe_path.name} missing, run doe-best to include the DOE baseline")
 
     sur = load_surrogate()
     # what the GA saw: the surrogate on the mesh it was given during the run
