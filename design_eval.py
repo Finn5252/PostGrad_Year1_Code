@@ -31,10 +31,10 @@ class Surrogate:
     scalers: ScalerBundle
 
 
-def load_surrogate() -> Surrogate:
-    "The model in settings.RUN_DIR, with its own crop, KNN size and scalers"
-    model, data_cfg = load_run(tag = "design")
-    scalers = ScalerBundle.load(RUN_DIR / "scalers.json")
+def load_surrogate(run_dir: Path = RUN_DIR) -> Surrogate:
+    "The model in run_dir, with its own crop, KNN size and scalers"
+    model, data_cfg = load_run(tag = "design", run_dir = run_dir)
+    scalers = ScalerBundle.load(run_dir / "scalers.json")
     return Surrogate(model, data_cfg.crop, data_cfg.knn_k, scalers)
 
 

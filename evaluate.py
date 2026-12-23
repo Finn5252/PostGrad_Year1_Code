@@ -30,11 +30,11 @@ PARITY_STRIDE = 1 # keep every n-th node in the parity file
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def load_run(tag: str = "eval") -> tuple[GCNSurrogate, DataConfig]:
+def load_run(tag: str = "eval", run_dir: Path = RUN_DIR) -> tuple[GCNSurrogate, DataConfig]:
     "Rebuild the model and the data config from the run directory"
-    cfg_path = RUN_DIR / "config.json"
+    cfg_path = run_dir / "config.json"
     if not cfg_path.exists():
-        raise FileNotFoundError(f"no config.json in {RUN_DIR}")
+        raise FileNotFoundError(f"no config.json in {run_dir}")
     saved = json.loads(cfg_path.read_text())
 
     data_saved = saved["data"]
@@ -53,12 +53,12 @@ def load_run(tag: str = "eval") -> tuple[GCNSurrogate, DataConfig]:
         target_normalisation = data_saved.get("target_normalisation", "none"),
         rho = data_saved.get("rho", RHO),
     )
-    check_scalers(data_cfg, RUN_DIR)
+    check_scalers(data_cfg, run_dir)
 
     model_cfg = GCNSurrogateConfig(**saved["model"])
     model = GCNSurrogate(model_cfg).to(DEVICE)
 
-    ckpt = torch.load(RUN_DIR / "best.pt", map_location = DEVICE)
+    ckpt = torch.load(run_dir / "best.pt", map_location = DEVICE)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
     print(f"[{tag}] loaded epoch {ckpt['epoch']} (val loss {ckpt['val_loss']:.6e}), "

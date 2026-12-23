@@ -5,6 +5,7 @@
     python optimise.py doe-best        CFD Cl / Cd,p of every DOE case, the baseline to beat
     python optimise.py run --seed 0    the GA; run it again after a crash and it resumes
     python optimise.py verify          full CFD on the best GA designs and the best DOE design
+    python optimise.py compare-models  every trained model against the CFD that verify solved
 
 Each candidate is meshed by the Workbench project (no solve), exported cell-centred by
 Fluent and scored by the GATv2 surrogate in settings.RUN_DIR. A generation is shared
@@ -53,6 +54,13 @@ KEEP_FILES = False # keep each candidate's mesh and CSV. They are large and veri
 
 TOP_K = 5 # distinct GA designs sent to full CFD by verify
 MIN_SEPARATION = 0.05 # in bounds-normalised units, so the top K are not one design repeated
+
+# the trained models compare-models scores, beside the one in RUN_DIR
+MODEL_DIRS = {
+    "GATv2, no loss": RUN_DIR,
+    "GATv2, surface": RUN_DIR.parent / "surfaceloss_fixed" / "GATv2",
+    "GCN, surface": RUN_DIR.parent / "surfaceloss_fixed",
+}
 
 # the mesher, replaceable in tests
 MESHER = ansys_pipeline.mesh_and_export
@@ -446,6 +454,61 @@ def verify() -> None:
             print(f"  {r['id']:<10} {r['L_Dp_ga']:8.2f}  failed: {r['error']}")
 
 
+def compare_models() -> None:
+    "Score each verified design with every model in MODEL_DIRS, on the mesh its CFD was solved on"
+    path = OPT_DIR / "verification.csv"
+    if not path.exists():
+        raise SystemExit(f"{path} missing, run verify first")
+    cases = []
+    with path.open(newline = "") as f:
+        for r in csv.DictReader(f):
+            cells = OPT_DIR / "verify" / ("doe" if r["id"].startswith("doe") else r["id"]) / "cells.csv"
+            if r["ok"] != "True" or not cells.exists():
+                print(f"[compare] {r['id']} skipped, it has no CFD result")
+                continue
+            nodes, targets, _ = read_case(cells)
+            cases.append((r["id"], nodes, targets[:, 0], {n: float(r[n]) for n in DESIGN_VARS},
+                          float(r["V_in"])))
+    if not cases:
+        raise SystemExit("[compare] no verified design has a CFD result")
+    compare_cases(cases, OPT_DIR / "model_comparison.csv")
+
+
+def compare_cases(cases: list[tuple], path: Path) -> list[dict]:
+    "cases holds (id, nodes, CFD pressure, design, V_in). One row per case and model"
+    rows = []
+    for name, run_dir in MODEL_DIRS.items():
+        if not (run_dir / "best.pt").exists():
+            print(f"[compare] {name} skipped, no best.pt in {run_dir}")
+            continue
+        sur = load_surrogate(run_dir)
+        for id_, nodes, pressure, design, v_in in cases:
+            cfd = cfd_coefficients(nodes, pressure, design, v_in, crop = sur.crop)
+            pred = score_nodes(sur, nodes, design, v_in)
+            rows.append({"id": id_, "model": name, **design, "V_in": v_in,
+                         **{f"{k}_cfd": cfd[k] for k in ("Cl", "Cdp", "L_Dp")},
+                         **{f"{k}_pred": pred[k] for k in ("Cl", "Cdp", "L_Dp")},
+                         "Cl_error_pct": 100 * (pred["Cl"] - cfd["Cl"]) / cfd["Cl"],
+                         "Cdp_error_pct": 100 * (pred["Cdp"] - cfd["Cdp"]) / cfd["Cdp"]})
+    if not rows:
+        raise SystemExit("[compare] none of MODEL_DIRS holds a trained model")
+    with path.open("w", newline = "") as f:
+        w = csv.DictWriter(f, fieldnames = list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"[compare] -> {path}")
+    print(f"  {'id':<10} {'model':<15} {'Cd,p CFD':>9} {'Cd,p pred':>10} {'error':>8} {'Cl/Cd,p CFD':>12} {'pred':>10}")
+    for r in sorted(rows, key = lambda r: r["id"]): # stable, so the models keep their order
+        print(f"  {r['id']:<10} {r['model']:<15} {r['Cdp_cfd']:9.5f} {r['Cdp_pred']:10.5f} "
+              f"{r['Cdp_error_pct']:+7.1f}% {r['L_Dp_cfd']:12.1f} {r['L_Dp_pred']:10.1f}")
+    print("  mean absolute error")
+    for name in dict.fromkeys(r["model"] for r in rows):
+        mine = [r for r in rows if r["model"] == name]
+        print(f"  {name:<15} Cd,p {np.mean([abs(r['Cdp_error_pct']) for r in mine]):6.2f}%   "
+              f"Cl {np.mean([abs(r['Cl_error_pct']) for r in mine]):5.2f}%")
+    return rows
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description = __doc__,
                                  formatter_class = argparse.RawDescriptionHelpFormatter)
@@ -458,6 +521,7 @@ def main() -> None:
     p_bench.add_argument("sessions", type = int, nargs = "+")
     sub.add_parser("doe-best")
     sub.add_parser("verify")
+    sub.add_parser("compare-models")
     args = ap.parse_args()
 
     if args.cmd == "run":
@@ -468,6 +532,8 @@ def main() -> None:
         bench(args.sessions)
     elif args.cmd == "doe-best":
         doe_best()
+    elif args.cmd == "compare-models":
+        compare_models()
     else:
         verify()
 
