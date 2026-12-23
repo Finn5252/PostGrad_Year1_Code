@@ -95,6 +95,7 @@ try:
 except Exception:
     write_json(req["done"], {"finished": False, "step": step, "error": traceback.format_exc()})
     raise
+write_json(req["started"], {"started": True}) # lets the driver launch the next session
 # the whole of dp0, since the mesh transfer file is not always under the system's own folder
 watch = os.path.join(os.path.splitext(req["project"])[0] + "_files", "dp0")
 

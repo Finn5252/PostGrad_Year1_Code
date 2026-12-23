@@ -49,7 +49,12 @@ WB_TIMEOUT = 6 * 3600 # seconds for one session's share of a batch
 POLL_SECONDS = 5 # how often a running session is checked for finished candidates
 MESH_STALL = 20 * 60 # seconds without a finished design before a meshing session is stopped (normally ~4 min)
 LOCK_STALE = 5 * 60 # seconds after which another session may take over the geometry lock (normally ~1 min)
+LAUNCH_WAIT = 120 # longest wait for one session to open its project before the next is launched
+LAUNCH_TRIES = 4 # launches of a session that dies before it reaches its first design
 WB_ATTEMPTS = 2 # tries per design, so a random Workbench crash does not lose a good design
+
+# Several sessions starting at once crashed Workbench (exit code 3221225477), so they start one by one
+_launching = threading.Lock()
 
 TEMPLATE = Path(__file__).with_name("workbench_template.wbjn")
 
@@ -110,43 +115,48 @@ def _folder_gb(folder: Path) -> float:
 
 
 def session_projects(n: int) -> list[Path]:
-    """n copies of WB_PROJECT, one per Workbench session, since two sessions cannot open one project.
-
-    A copy is made again when WB_PROJECT has been saved since, so a change to the lean
-    project reaches every session, and when discard_copy was called on it.
-    """
+    "n copies of WB_PROJECT, one per Workbench session, since two sessions cannot open one project"
     if not WB_PROJECT.exists():
         raise FileNotFoundError(f"Workbench project not found: {WB_PROJECT}. Set WB_PROJECT")
-    files = WB_PROJECT.with_name(WB_PROJECT.stem + "_files")
+    files = _project_files()
     size = _folder_gb(files) if files.exists() else 0.0
     if size > MAX_PROJECT_GB:
         raise SystemExit(f"{files} holds {size:.1f} GB. Point WB_PROJECT at a lean copy with only "
                          f"design point 0 (or raise MAX_PROJECT_GB)")
+    return [session_project(k) for k in range(n)]
+
+
+def _project_files() -> Path:
+    return WB_PROJECT.with_name(WB_PROJECT.stem + "_files")
+
+
+def session_project(k: int) -> Path:
+    """The copy of WB_PROJECT that session k works on.
+
+    It is made again when WB_PROJECT has been saved since, so a change to the lean
+    project reaches every session, and when discard_copy was called on it.
+    """
     # "layout" was added with the geometry lock: older copies may hold a crashed session's geometry
     source = {"source": str(WB_PROJECT), "mtime": WB_PROJECT.stat().st_mtime, "layout": 2}
-    out = []
-    for k in range(n):
-        dest = SESSION_ROOT / f"s{k}"
-        if dest.exists() and not (dest / "copied_from.json").exists():
-            shutil.rmtree(dest, ignore_errors = True)
-            if dest.exists(): # still held open by a stopped session
-                dest = SESSION_ROOT / f"s{k}_{uuid.uuid4().hex[:6]}"
-        proj = dest / WB_PROJECT.name
-        marker = dest / "copied_from.json"
-        fresh = (marker.exists() and proj.exists()
-                 and json.loads(marker.read_text()) == source)
-        if not fresh:
-            print(f"[ansys] copying {WB_PROJECT.name} for session {k}")
-            shutil.rmtree(dest, ignore_errors = True)
-            dest.mkdir(parents = True)
-            shutil.copy2(WB_PROJECT, proj)
-            if files.exists():
-                # a lock left by an open or crashed Workbench would stop the copy opening
-                shutil.copytree(files, dest / files.name,
-                                ignore = shutil.ignore_patterns("*.lock", ".lock*", "*.lck"))
-            marker.write_text(json.dumps(source))
-        out.append(proj)
-    return out
+    files = _project_files()
+    dest = SESSION_ROOT / f"s{k}"
+    marker = dest / "copied_from.json"
+    proj = dest / WB_PROJECT.name
+    if marker.exists() and proj.exists() and json.loads(marker.read_text()) == source:
+        return proj
+    print(f"[ansys] copying {WB_PROJECT.name} for session {k}")
+    shutil.rmtree(dest, ignore_errors = True)
+    if dest.exists(): # still held open by a stopped session
+        dest = SESSION_ROOT / f"s{k}_{uuid.uuid4().hex[:6]}"
+    dest.mkdir(parents = True)
+    proj = dest / WB_PROJECT.name
+    shutil.copy2(WB_PROJECT, proj)
+    if files.exists():
+        # a lock left by an open or crashed Workbench would stop the copy opening
+        shutil.copytree(files, dest / files.name,
+                        ignore = shutil.ignore_patterns("*.lock", ".lock*", "*.lck"))
+    (dest / "copied_from.json").write_text(json.dumps(source))
+    return proj
 
 
 def discard_copy(project: Path) -> None:
@@ -215,11 +225,12 @@ def _read_status(c: Candidate, fallback: str) -> None:
 
 def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
                   suffixes: tuple[str, ...], project: Path = WB_PROJECT,
-                  on_done = None, label: str = "") -> None:
+                  on_done = None, label: str = "") -> bool:
     """Update the given component once per candidate, in one Workbench session on project.
 
     on_done(candidate) is called as each candidate finishes, while the session carries
-    on with the next, so its Fluent export can start straight away.
+    on with the next, so its Fluent export can start straight away. Returns False if
+    Workbench died before any candidate was finished, which launching it again may fix.
     """
     if not project.exists():
         raise FileNotFoundError(f"Workbench project not found: {project}. Set WB_PROJECT")
@@ -233,6 +244,8 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
 
     done = batch_dir / "wb_done.json"
     done.unlink(missing_ok = True)
+    started = batch_dir / "wb_started.json"
+    started.unlink(missing_ok = True)
     request = {
         "project": str(project),
         "system": COMPONENT_SYSTEM[component],
@@ -243,6 +256,7 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
         "owner": uuid.uuid4().hex,
         "suffixes": list(suffixes),
         "done": str(done),
+        "started": str(started),
         "candidates": [{"id": c.id, "out_dir": str(c.folder),
                         "expressions": expressions(c.design, c.v_in)} for c in cands],
     }
@@ -268,8 +282,12 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
                     on_done(c)
 
     with open(log_path, "w", encoding = "utf-8", errors = "replace") as log:
-        proc = subprocess.Popen(wb_command(journal), cwd = batch_dir,
-                                stdout = log, stderr = subprocess.STDOUT)
+        with _launching:
+            proc = subprocess.Popen(wb_command(journal), cwd = batch_dir,
+                                    stdout = log, stderr = subprocess.STDOUT)
+            t0 = last = time.time()
+            while proc.poll() is None and not started.exists() and time.time() - t0 < LAUNCH_WAIT:
+                time.sleep(min(1, POLL_SECONDS))
         while proc.poll() is None:
             now = time.time()
             if now - t0 > WB_TIMEOUT or now - last > stall:
@@ -307,6 +325,7 @@ def run_workbench(cands: list[Candidate], batch_dir: Path, component: str,
     for c in cands:
         if c.id not in reported:
             _read_status(c, startup or f"Workbench wrote no status, see {log_path}")
+    return bool(reported) or done.exists() or bool(timed_out)
 
 
 def wb_command(journal: Path) -> list[str]:
@@ -460,9 +479,15 @@ def _one_round(cands: list[Candidate], batch_dir: Path, component: str, suffixes
 
             def session(k: int) -> None:
                 try:
-                    run_workbench(groups[k], batch_dir / f"wb{k}", component, suffixes,
-                                  project = projects[k], on_done = submit,
-                                  label = f" session {k}" if n > 1 else "")
+                    for launch in range(1, LAUNCH_TRIES + 1):
+                        if run_workbench(groups[k], batch_dir / f"wb{k}", component, suffixes,
+                                         project = projects[k], on_done = submit,
+                                         label = f" session {k}" if n > 1 else ""):
+                            break
+                        discard_copy(projects[k])
+                        if launch < LAUNCH_TRIES:
+                            print(f"[ansys] launching session {k} again ({launch + 1} of {LAUNCH_TRIES})")
+                            projects[k] = session_project(k)
                 except Exception as exc: # noqa: BLE001, the other sessions carry on
                     for c in groups[k]:
                         if not c.ok and not c.error:
