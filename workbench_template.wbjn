@@ -1,15 +1,10 @@
 # -*- coding: utf-8 -*-
-# Workbench 2025 R2 batch journal, rendered and run by ansys_pipeline.py with
-#     RunWB2.exe -B -R <this file>
-# IronPython 2.7: no f-strings, no pathlib.
-#
-# For each candidate: set the parameters on design point 0, update the geometry,
-# update one component (Mesh for the optimisation, Solution for verification),
-# then copy every mesh, case or data file that the update wrote into the
-# candidate's own folder. The project is never saved, so the retained DOE design
-# points are not touched. Only dp0's working files are overwritten.
-#
-# {REQUEST} is replaced with the path of the request JSON written by the driver.
+
+# Workbench batch journal, filled in and run by ansys_pipeline.py
+# IronPython 2.7, so no f-strings and no pathlib
+# the project is never saved, only the working files of design point 0 are overwritten
+
+# libraries
 
 import json
 import os
@@ -17,35 +12,38 @@ import shutil
 import time
 import traceback
 
-REQUEST = r"{REQUEST}"
+# settings
+
+REQUEST = r"{REQUEST}" # path of the request, put in by ansys_pipeline.py
+
+
+def read_json(path):
+    with open(path) as fh:
+        return json.loads(fh.read())
 
 
 def write_json(path, obj):
-    f = open(path, "w")
-    try:
-        f.write(json.dumps(obj, indent=2))
-    finally:
-        f.close()
+    with open(path, "w") as fh:
+        fh.write(json.dumps(obj, indent = 2))
 
 
 def new_files(root, suffixes, since):
-    "Files under root whose name ends in one of suffixes, modified at or after since"
-    hits = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in filenames:
-            low = name.lower()
-            if not any([low.endswith(s) for s in suffixes]):
-                continue
-            path = os.path.join(dirpath, name)
-            if os.path.getmtime(path) >= since:
-                hits.append(path)
-    return hits
+    "Files under root that end in one of the suffixes and were written after since"
+    found = []
+    for folder, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.lower().endswith(tuple(suffixes)) and os.path.getmtime(path) >= since:
+                found.append(path)
+    return found
 
+
+# geometry lock, shared by all sessions
 
 def take_lock(path, owner, stale):
-    """Wait for the lock folder shared by all sessions. Making a folder either works or fails, so
-    only one session gets it. A lock older than stale seconds was left by a crashed session"""
+    "Wait until this session holds the lock. One older than stale seconds was left by a crash"
     while True:
+        # making a folder either works or fails, so only one session can get it
         try:
             os.mkdir(path)
             write_json(os.path.join(path, "owner.json"), {"owner": owner})
@@ -62,72 +60,61 @@ def take_lock(path, owner, stale):
 
 
 def release_lock(path, owner):
-    "Only if it is still ours: a stale lock may have passed to another session"
+    "Remove the lock, unless it was stale and has passed to another session"
     try:
-        g = open(os.path.join(path, "owner.json"))
-        try:
-            mine = json.loads(g.read())["owner"] == owner
-        finally:
-            g.close()
-        if mine:
+        if read_json(os.path.join(path, "owner.json"))["owner"] == owner:
             shutil.rmtree(path, True)
     except Exception:
         pass
 
 
-f = open(REQUEST)
-req = json.loads(f.read())
-f.close()
+# open the project
 
-# a failure here (project locked, a system or component not found) is written to the done
-# file, so the driver can report it instead of only finding no candidate status
-step = "opening the project"
+req = read_json(REQUEST)
+step = "opening the project" # reported if one of these fails
 try:
-    Open(FilePath=req["project"])
+    Open(FilePath = req["project"])
     step = "getting design point 0"
-    dp = Parameters.GetDesignPoint(Name="0")
-    step = "getting system " + req["system"]
-    system = GetSystem(Name=req["system"])
-    step = "getting component " + req["component"]
-    component = system.GetComponent(Name=req["component"])
-    step = "getting the Geometry component of system " + req["geometry_system"]
-    geometry = GetSystem(Name=req["geometry_system"]).GetComponent(Name="Geometry")
+    dp = Parameters.GetDesignPoint(Name = "0")
+    step = "getting component " + req["component"] + " of system " + req["system"]
+    component = GetSystem(Name = req["system"]).GetComponent(Name = req["component"])
+    step = "getting the geometry of system " + req["geometry_system"]
+    geometry = GetSystem(Name = req["geometry_system"]).GetComponent(Name = "Geometry")
 except Exception:
     write_json(req["done"], {"finished": False, "step": step, "error": traceback.format_exc()})
     raise
-write_json(req["started"], {"started": True}) # lets the driver launch the next session
-# the whole of dp0, since the mesh transfer file is not always under the system's own folder
-watch = os.path.join(os.path.splitext(req["project"])[0] + "_files", "dp0")
+write_json(req["started"], {"started": True}) # the next session may now launch
+
+# all of design point 0, since the mesh is not always written under its own system
+dp0_dir = os.path.join(os.path.splitext(req["project"])[0] + "_files", "dp0")
+
+# update every candidate
 
 for cand in req["candidates"]:
-    out_dir = cand["out_dir"]
     status = {"id": cand["id"], "ok": False}
     t0 = time.time()
     try:
-        for pair in cand["expressions"]:
-            dp.SetParameterExpression(Parameter=Parameters.GetParameter(Name=pair[0]),
-                                      Expression=pair[1])
-        since = time.time()
-        # sessions rebuilding the geometry at the same moment crashed AnsysWBU, so they take turns
+        for param_id, value in cand["expressions"]:
+            dp.SetParameterExpression(Parameter = Parameters.GetParameter(Name = param_id), Expression = value)
+
+        # one session at a time, since rebuilding the geometry together crashed Workbench
         take_lock(req["lock"], req["owner"], req["lock_stale"])
-        status["lock_wait"] = time.time() - since
         try:
-            geometry.Update(AllDependencies=True)
+            geometry.Update(AllDependencies = True)
         finally:
             release_lock(req["lock"], req["owner"])
-        status["geometry_seconds"] = time.time() - since - status["lock_wait"]
-        component.Update(AllDependencies=True)
-        files = new_files(watch, req["suffixes"], since)
+        component.Update(AllDependencies = True)
+
+        files = new_files(dp0_dir, req["suffixes"], t0)
         if not files:
-            raise RuntimeError("update finished but wrote no file ending in %s under %s"
-                               % (", ".join(req["suffixes"]), watch))
+            raise RuntimeError("the update wrote no file ending in " + ", ".join(req["suffixes"]))
         for path in files:
-            shutil.copy2(path, os.path.join(out_dir, os.path.basename(path)))
+            shutil.copy2(path, os.path.join(cand["out_dir"], os.path.basename(path)))
         status["ok"] = True
         status["files"] = [os.path.basename(p) for p in files]
     except Exception:
         status["error"] = traceback.format_exc()
     status["seconds"] = time.time() - t0
-    write_json(os.path.join(out_dir, "wb_status.json"), status)
+    write_json(os.path.join(cand["out_dir"], "wb_status.json"), status)
 
 write_json(req["done"], {"finished": True})
