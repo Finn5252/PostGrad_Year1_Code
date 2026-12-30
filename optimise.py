@@ -30,15 +30,17 @@ from settings import RUN_DIR
 
 TASK = "compare_models" # "check_dp", "bench", "doe_best", "ga", "verify" or "compare_models"
 
-OPT_DIR = RUN_DIR / "optimisation_checked" # "optimisation" holds the first run, without the drag check
+# "optimisation" and "optimisation_checked" hold the earlier runs, scored with the old pressure drag. Point OPT_DIR at
+# "optimisation_checked" to rescore the designs solved there with compare_models
+OPT_DIR = RUN_DIR / "optimisation_wall"
 DOE_FILE = RUN_DIR / "optimisation" / "doe_cfd_wall.csv" # written by doe_best, read by the drag check
 
 # optimisation problem
 V_IN = 10.0 # inlet velocity, m/s
 BOUNDS = {"m": (0.0, 0.04), "p": (0.3, 0.4), "t": (0.08, 0.24), "AoA": (0.0, 5.0)} # the DOE ranges
 DECIMALS = {"m": 4, "p": 3, "t": 4, "AoA": 2} # designs are rounded to these before meshing
-DRAG_FLOOR = 0.849 # a predicted drag below this fraction of the quadratic fit is replaced by the fit
-# (2.5th percentile of GATv2 over the fit on the validation cases)
+DRAG_FLOOR = 0.917 # a predicted drag below this fraction of the quadratic fit is replaced by the fit
+# (2.5th percentile of the CFD over the fit on the training cases, so the CFD itself rarely lies below it)
 
 # genetic algorithm
 SEED = 0 # for replicability
@@ -55,7 +57,7 @@ KEEP_FILES = False # keep the mesh and CSV of every candidate
 # verification
 TOP_K = 3 # GA designs solved in CFD
 MIN_SEPARATION = 0.05 # smallest distance between those designs, with each variable scaled by its bounds
-VERIFY_DOE = False # also solve the best DOE design again
+VERIFY_DOE = True # also solve the best DOE design again
 
 # checks
 CHECK_DP = 2859 # DOE design meshed again by check_dp
