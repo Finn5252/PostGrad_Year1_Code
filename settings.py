@@ -5,3 +5,4 @@ OUT_DIR = r"C:\Users\26664984\Documents\Masters\Model_training\cosine\Normalisat
 RUN_DIR = Path(r"C:\Users\26664984\Documents\Masters\Model_training\cosine\Normalisation\GATv2") 
 
 RHO = 1025.0 
+MU = 1.07e-3 # viscosity of the sea water in Pa s, as set in Fluent

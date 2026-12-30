@@ -20,7 +20,7 @@ from scipy.spatial import cKDTree
 
 from ansys_pipeline import MESH_COMPONENT, Candidate, mesh_and_export
 from data import CaseStore, DataConfig, _split_indices
-from design_eval import (DESIGN_VARS, MIN_PANELS_MATCHED, Surrogate, cfd_coefficients, load_surrogate,
+from design_eval import (DESIGN_VARS, MIN_WALL_COVERED, Surrogate, cfd_coefficients, load_surrogate,
                          score_csv, score_nodes)
 from evaluate import load_run
 from pack_h5 import read_case
@@ -31,13 +31,14 @@ from settings import RUN_DIR
 TASK = "compare_models" # "check_dp", "bench", "doe_best", "ga", "verify" or "compare_models"
 
 OPT_DIR = RUN_DIR / "optimisation_checked" # "optimisation" holds the first run, without the drag check
-DOE_FILE = RUN_DIR / "optimisation" / "doe_cfd.csv" # written by doe_best, read by the drag check
+DOE_FILE = RUN_DIR / "optimisation" / "doe_cfd_wall.csv" # written by doe_best, read by the drag check
 
 # optimisation problem
 V_IN = 10.0 # inlet velocity, m/s
 BOUNDS = {"m": (0.0, 0.04), "p": (0.3, 0.4), "t": (0.08, 0.24), "AoA": (0.0, 5.0)} # the DOE ranges
 DECIMALS = {"m": 4, "p": 3, "t": 4, "AoA": 2} # designs are rounded to these before meshing
-DRAG_FLOOR = 0.816 # a predicted drag below this fraction of the quadratic fit is replaced by the fit
+DRAG_FLOOR = 0.849 # a predicted drag below this fraction of the quadratic fit is replaced by the fit
+# (2.5th percentile of GATv2 over the fit on the validation cases)
 
 # genetic algorithm
 SEED = 0 # for replicability
@@ -69,7 +70,7 @@ MODEL_DIRS = {
 }
 
 TASKS = ("check_dp", "bench", "doe_best", "ga", "verify", "compare_models")
-LOG_COLUMNS = ["id", "gen", *DESIGN_VARS, "V_in", "ok", "Cl", "Cdp", "L_Dp", "panels_matched",
+LOG_COLUMNS = ["id", "gen", *DESIGN_VARS, "V_in", "ok", "Cl", "Cdp", "L_Dp", "wall_covered",
                "n_cells", "wb_seconds", "Cdp_surrogate", "Cdp_trend", "replaced", "error"]
 
 
@@ -125,7 +126,7 @@ class EvalLog:
     def _parse(r: dict) -> dict:
         "A CSV row back to numbers and flags"
         row = dict(r)
-        for name in (*DESIGN_VARS, "V_in", "Cl", "Cdp", "L_Dp", "panels_matched", "wb_seconds",
+        for name in (*DESIGN_VARS, "V_in", "Cl", "Cdp", "L_Dp", "wall_covered", "wb_seconds",
                      "Cdp_surrogate", "Cdp_trend"):
             row[name] = float(r[name]) if r.get(name) else float("nan")
         for name in ("ok", "replaced"):
@@ -206,7 +207,7 @@ def result_row(cand: Candidate, gen: int, sur: Surrogate, trend: DragTrend) -> d
     nan = float("nan")
     row = {
         "id": cand.id, "gen": gen, **cand.design, "V_in": cand.v_in, "ok": False,
-        "Cl": nan, "Cdp": nan, "L_Dp": nan, "panels_matched": nan, "n_cells": 0,
+        "Cl": nan, "Cdp": nan, "L_Dp": nan, "wall_covered": nan, "n_cells": 0,
         "wb_seconds": cand.wb_seconds, "Cdp_surrogate": nan, "Cdp_trend": nan,
         "replaced": False, "error": cand.error,
     }
@@ -226,8 +227,8 @@ def result_row(cand: Candidate, gen: int, sur: Surrogate, trend: DragTrend) -> d
     if np.isfinite(score["Cdp"]) and score["Cdp"] < DRAG_FLOOR * cdp_trend:
         row["Cdp"], row["L_Dp"], row["replaced"] = cdp_trend, score["Cl"] / cdp_trend, True
 
-    if score["panels_matched"] < MIN_PANELS_MATCHED:
-        row["error"] = f"only {score['panels_matched']:.1%} of the outline matched to cells"
+    if score["wall_covered"] < MIN_WALL_COVERED:
+        row["error"] = f"only {score['wall_covered']:.1%} of the outline has first cells"
     elif not np.isfinite(row["L_Dp"]):
         row["error"] = f"pressure drag {row['Cdp']:.3g} is not usable"
     else:
@@ -275,7 +276,7 @@ def check_config(path: Path) -> None:
         "sbx": {"prob": SBX_PROB, "eta": SBX_ETA},
         "pm": {"prob": 1.0, "prob_var": PM_PROB_VAR, "eta": PM_ETA},
         "drag_check": {"trend": "quadratic", "floor": DRAG_FLOOR},
-        "min_panels_matched": MIN_PANELS_MATCHED,
+        "min_wall_covered": MIN_WALL_COVERED,
         "run_dir": str(RUN_DIR),
         "mesh_component": MESH_COMPONENT,
     }
@@ -424,7 +425,7 @@ def verify() -> None:
         row = {"id": cand.id, **cand.design, "V_in": cand.v_in, "ok": cand.ok, "error": cand.error,
                "L_Dp_ga": ga_ratio.get(cand.id, float("nan"))}
         if cand.ok:
-            nodes, targets, _ = read_case(cand.csv)
+            nodes, targets, _ = read_case(cand.csv, columns = ("static_pressure",))
             cfd = cfd_coefficients(nodes, targets[:, 0], cand.design, cand.v_in, sur.crop)
             pred = score_nodes(sur, nodes, cand.design, cand.v_in)
             row.update({f"{k}_cfd": v for k, v in cfd.items()})
@@ -466,7 +467,7 @@ def compare_models() -> None:
         if r["ok"] != "True" or not cells.exists():
             print(f"[compare] {r['id']} skipped, no CFD result")
             continue
-        nodes, targets, _ = read_case(cells)
+        nodes, targets, _ = read_case(cells, columns = ("static_pressure",))
         cases.append((r["id"], nodes, targets[:, 0], {n: float(r[n]) for n in DESIGN_VARS}, float(r["V_in"])))
     if not cases:
         raise ValueError(f"no design in {path} has a CFD result")
@@ -553,7 +554,7 @@ def check_dp() -> None:
     mesh_and_export([cand], out)
     if not cand.ok:
         raise RuntimeError(f"dp {CHECK_DP} failed: {cand.error}")
-    nodes_new, _, _ = read_case(cand.csv)
+    nodes_new, _, _ = read_case(cand.csv, columns = ())
 
     # each new cell against the training cell nearest to it
     dist, idx = cKDTree(nodes_ref[:, :2]).query(nodes_new[:, :2])

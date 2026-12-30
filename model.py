@@ -17,7 +17,7 @@ class GCNSurrogateConfig:
     "Dimensions and depth"
     n_node_features: int = 3 # x, y, cell volume
     n_scalar_features: int = 5 # m, p, t, AoA, V_in
-    n_outputs: int = 2 # static pressure, velocity magnitude
+    n_outputs: int = 3 # static pressure, x velocity, y velocity
     hidden: int = 256 # neurons per layer
     n_shared_blocks: int = 4 # number of shared layer blocks
     n_gcn_blocks: int = 3 # number of gcn blocks with the exception of the final output convolution

@@ -6,7 +6,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import h5py
 import numpy as np
@@ -21,6 +21,7 @@ CSV_GLOB = "*.csv" # one export per design point
 PARAM_TABLE = Path(r"C:\Users\26664984\Documents\Masters\Simulations\revision 3\parameter set.csv")
 OUT_PATH = Path(H5_PATH)
 
+OVERWRITE = False # True replaces an existing OUT_PATH
 LIMIT: Optional[int] = None # pack only the first n cases, for a pilot run. None = all
 
 DP_ID_FROM_FILENAME = r"(\d+)" # last run of digits in the filename stem.
@@ -32,11 +33,24 @@ MIN_ROWS_PER_CASE = 1000 # fewer rows than this is treated as a truncated export
 EXCLUDE_DP_IDS = {0} # DP 0 is the Workbench base design point, not part of the DOE
 PROGRESS_EVERY = 25 # cases between progress lines
 
-CSV_HEADER = ["cellnumber", "x-coordinate", "y-coordinate", "velocity-magnitude", "pressure", "cell-volume"]
-USE_COLS = [0, 1, 2, 3, 4, 5]
+# Fluent's name of each stored column. Columns are found by name, so their order in the export does not matter
+CSV_NAMES = {
+    "x": "x-coordinate",
+    "y": "y-coordinate",
+    "cell_volume": "cell-volume",
+    "static_pressure": "pressure",
+    "x_velocity": "x-velocity",
+    "y_velocity": "y-velocity",
+    "velocity_magnitude": "velocity-magnitude",
+    "turbulent_viscosity": "viscosity-turb",
+}
+CELL_ID = "cellnumber"
 
 NODE_COLUMNS = ["x", "y", "cell_volume"]
-TARGET_COLUMNS = ["static_pressure", "velocity_magnitude"]
+# everything stored per cell. data.py picks the ones a model predicts, so the velocity magnitude keeps the
+# earlier models usable on the new file, and the turbulent viscosity is there for the momentum loss
+TARGET_COLUMNS = ["static_pressure", "x_velocity", "y_velocity", "velocity_magnitude", "turbulent_viscosity"]
+MAX_SPEED_MISMATCH = 1e-3 # largest difference between |V| and its components, as a fraction of the highest |V|
 SCALAR_COLUMNS = ["m", "p", "t", "AoA", "V_in"]
 
 # Workbench parameter IDs and the scalar each one holds
@@ -53,23 +67,32 @@ def read_header(path: Path) -> list[str]:
     return [name.strip() for name in line.rstrip("\n").split(",")]
 
 
-def read_case(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    "Return (node_data (n,3), targets (n,2), cell_ids (n,))"
+def missing_columns(header: list[str], columns: Sequence[str]) -> list[str]:
+    "Fluent names of the stored columns that are not in the header, or are in it more than once"
+    needed = [CELL_ID] + [CSV_NAMES[n] for n in columns]
+    return [name for name in needed if header.count(name) != 1]
+
+
+def read_case(path: Path, columns: Sequence[str] = TARGET_COLUMNS) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    "Return (node_data (n, 3), the chosen target columns (n, d), cell_ids (n,))"
+    header = read_header(path)
+    missing = missing_columns(header, [*NODE_COLUMNS, *columns])
+    if missing:
+        fail(f"{path.name}: column(s) {missing} missing or repeated in {header}")
     frame = pd.read_csv(
         path,
         header = 0,
-        usecols = USE_COLS,
-        # renamed c0 to c5, so the columns are picked by position and not by the export's spelling
-        names = [f"c{i}" for i in range(len(CSV_HEADER))],
+        names = header, # stripped of the padding Fluent adds
+        usecols = [CELL_ID] + [CSV_NAMES[n] for n in (*NODE_COLUMNS, *columns)],
         dtype = np.float64,
         skipinitialspace = True,
     )
     if frame.empty:
         fail(f"{path.name} has a header but no data rows")
 
-    node = np.stack([frame["c1"], frame["c2"], frame["c5"]], axis = 1) # x, y, volume
-    targets = np.stack([frame["c4"], frame["c3"]], axis = 1) # pressure, velocity
-    cell_ids = frame["c0"].to_numpy()
+    node = frame[[CSV_NAMES[n] for n in NODE_COLUMNS]].to_numpy()
+    targets = frame[[CSV_NAMES[n] for n in columns]].to_numpy()
+    cell_ids = frame[CELL_ID].to_numpy()
 
     for name, arr in (("node_data", node), ("targets", targets)):
         if not np.all(np.isfinite(arr)):
@@ -78,6 +101,12 @@ def read_case(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     # Cell numbers are integers. Fractional values mean a wrong column, or fields merged by the wrong separator
     if np.any(cell_ids != np.floor(cell_ids)):
         fail(f"{path.name}: cell numbers are not integral -- wrong column or separator?")
+
+    if {"x_velocity", "y_velocity", "velocity_magnitude"} <= set(columns):
+        speed = frame[CSV_NAMES["velocity_magnitude"]]
+        off = np.abs(np.hypot(frame[CSV_NAMES["x_velocity"]], frame[CSV_NAMES["y_velocity"]]) - speed).max()
+        if off > MAX_SPEED_MISMATCH * speed.max():
+            fail(f"{path.name}: the velocity components differ from the velocity magnitude by up to {off:.3g} m/s")
 
     # read at float64 for the parse, stored at float32 to halve the file size
     return node.astype(np.float32), targets.astype(np.float32), cell_ids.astype(np.int64)
@@ -187,6 +216,9 @@ def verify_written_file(path: Path, param_table: dict[int, np.ndarray]) -> None:
 def main() -> None:
     t0 = time.time()
 
+    if OUT_PATH.exists() and not OVERWRITE:
+        fail(f"{OUT_PATH} already exists. Give the new file another name in settings.py, or set OVERWRITE = True")
+
     param_table = load_param_table()
     case_paths = discover_cases()
     print(f"[pack] {len(case_paths)} CSV file(s), {len(param_table)} parameter rows")
@@ -206,34 +238,28 @@ def main() -> None:
         selected = selected[:LIMIT]
         print(f"[pack] LIMIT={LIMIT}: processing {len(selected)} of {len(case_paths)} cases")
 
-    header = read_header(case_paths[selected[0]])
-    if header != CSV_HEADER:
-        fail(f"unexpected header:\n  expected {CSV_HEADER}\n  found    {header}")
-
+    n_targets = len(TARGET_COLUMNS)
     offsets = [0]
     dp_ids: list[int] = []
     scalars: list[np.ndarray] = []
     node_min = np.full(3, np.inf)
     node_max = np.full(3, -np.inf)
-    target_min = np.full(2, np.inf)
-    target_max = np.full(2, -np.inf)
+    target_min = np.full(n_targets, np.inf)
+    target_max = np.full(n_targets, -np.inf)
 
     OUT_PATH.parent.mkdir(parents = True, exist_ok = True)
     with h5py.File(OUT_PATH, "w") as f:
         # maxshape = (None, ...) lets the datasets grow as each case is appended
         node_ds = f.create_dataset("node_data", shape = (0, 3), maxshape = (None, 3),
                                    dtype = np.float32, chunks = True)
-        target_ds = f.create_dataset("targets", shape = (0, 2), maxshape = (None, 2),
+        target_ds = f.create_dataset("targets", shape = (0, n_targets), maxshape = (None, n_targets),
                                      dtype = np.float32, chunks = True)
         cell_ds = f.create_dataset("cell_ids", shape = (0,), maxshape = (None,),
                                    dtype = np.int64, chunks = True)
 
         for k, dp_id in enumerate(selected):
             path = case_paths[dp_id]
-            # every file's header is checked, not only the first
-            if read_header(path) != CSV_HEADER:
-                fail(f"{path.name} has a different header from the first file")
-
+            # checks the header of every file
             node, targets, cell_ids = read_case(path)
             n = node.shape[0]
             if n < MIN_ROWS_PER_CASE:

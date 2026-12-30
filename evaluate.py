@@ -10,7 +10,7 @@ import torch
 from torch_geometric.loader import DataLoader
 
 from data import (CropBox, DataConfig, ScalerBundle, build_splits, freestream_reference,
-                  targets_to_physical)
+                  targets_to_physical, with_velocity_magnitude)
 from metrics import NMAPEAccumulator, RelativeErrorAccumulator, RelativeErrorConfig
 from model import GCNSurrogate, GCNSurrogateConfig, count_parameters
 from settings import H5_PATH, RHO, RUN_DIR
@@ -45,6 +45,8 @@ def load_run(tag: str = "eval", run_dir: Path = RUN_DIR) -> tuple[GCNSurrogate, 
         target_columns = tuple(data_saved["target_columns"]),
         scalar_columns = tuple(data_saved["scalar_columns"]),
         crop = CropBox(**crop) if crop else None,
+        # runs saved before the setting existed used knn
+        graph = data_saved.get("graph", "knn"),
         knn_k = data_saved["knn_k"],
         cache_dir = data_saved["cache_dir"],
         split_fractions = tuple(data_saved["split_fractions"]),
@@ -79,36 +81,40 @@ def check_scalers(data_cfg: DataConfig, run_dir: Path) -> None:
         )
 
 
+def output_names(scalers: ScalerBundle) -> list[str]:
+    "The predicted fields, plus |V| when it follows from predicted components"
+    return with_velocity_magnitude(np.zeros((0, len(scalers.target_columns))), scalers.target_columns)[1]
+
+
 @torch.no_grad()
 def relative_errors(model, loader, scalers: ScalerBundle, cfg: RelativeErrorConfig, device: str) -> dict:
     "Relative L1/L2 per target field, in Pa and m/s. Two passes: field scale, then the errors themselves"
     model.eval()
-    acc = RelativeErrorAccumulator(scalers.target_columns, cfg)
+    physical = lambda z, batch: with_velocity_magnitude(targets_to_physical(z, batch, scalers), scalers.target_columns)[0]
+    acc = RelativeErrorAccumulator(output_names(scalers), cfg)
     for batch in loader:
-        acc.update_scale(targets_to_physical(batch.y.to(device), batch, scalers))
+        acc.update_scale(physical(batch.y.to(device), batch))
     acc.lock_scale()
 
     for batch in loader:
         batch = batch.to(device)
         pred = model(batch.x, batch.edge_index, batch.scalars, batch.batch)
-        acc.update(
-            targets_to_physical(pred, batch, scalers),
-            targets_to_physical(batch.y, batch, scalers),
-        )
+        acc.update(physical(pred, batch), physical(batch.y, batch))
     return acc.result()
 
 
 @torch.no_grad()
 def nmape(model, loader, scalers: ScalerBundle) -> dict:
     "Error as a percentage of a per-case reference: V_in for velocity, the dynamic pressure for pressure"
-    acc = NMAPEAccumulator(scalers.target_columns)
+    names = output_names(scalers)
+    acc = NMAPEAccumulator(names)
     v_index = list(scalers.scalar_columns).index("V_in")
 
     for batch in loader:
         batch = batch.to(DEVICE)
         pred = model(batch.x, batch.edge_index, batch.scalars, batch.batch)
-        y_pred = targets_to_physical(pred, batch, scalers)
-        y_true = targets_to_physical(batch.y, batch, scalers)
+        y_pred, _ = with_velocity_magnitude(targets_to_physical(pred, batch, scalers), scalers.target_columns)
+        y_true, _ = with_velocity_magnitude(targets_to_physical(batch.y, batch, scalers), scalers.target_columns)
         scalars_phys = scalers.scalar.inverse_transform(batch.scalars.cpu().numpy())
 
         # one graph at a time, since the reference differs per case
@@ -116,7 +122,7 @@ def nmape(model, loader, scalers: ScalerBundle) -> dict:
         for g in range(scalars_phys.shape[0]):
             n = int((batch.batch == g).sum().item())
             v_in = float(scalars_phys[g, v_index])
-            ref = freestream_reference(v_in, scalers.target_columns, scalers.rho)[0]
+            ref = freestream_reference(v_in, names, scalers.rho)[0]
             acc.update(y_pred[offset:offset + n], y_true[offset:offset + n], ref)
             offset += n
     return acc.result()
@@ -134,8 +140,8 @@ def export_fields(model, dataset, scalers: ScalerBundle, n_cases: int) -> None:
         pred = model(batch.x, batch.edge_index, batch.scalars, None)
 
         xy = scalers.node.inverse_transform(batch.x.cpu().numpy())[:, :2]
-        y_pred = targets_to_physical(pred, batch, scalers).cpu().numpy()
-        y_true = targets_to_physical(batch.y, batch, scalers).cpu().numpy()
+        y_pred, names = with_velocity_magnitude(targets_to_physical(pred, batch, scalers).cpu().numpy(), scalers.target_columns)
+        y_true, _ = with_velocity_magnitude(targets_to_physical(batch.y, batch, scalers).cpu().numpy(), scalers.target_columns)
         scalars_phys = scalers.scalar.inverse_transform(batch.scalars.cpu().numpy())[0]
 
         np.savez_compressed(
@@ -144,7 +150,7 @@ def export_fields(model, dataset, scalers: ScalerBundle, n_cases: int) -> None:
             pred = y_pred, true = y_true,
             scalars = scalars_phys,
             # dtype = object stores the names as strings, which plot.py reads back with allow_pickle
-            target_columns = np.array(scalers.target_columns, dtype = object),
+            target_columns = np.array(names, dtype = object),
             scalar_columns = np.array(scalers.scalar_columns, dtype = object),
         )
 
@@ -161,6 +167,8 @@ def export_parity(model, loader, scalers: ScalerBundle, path: Path, stride: int)
         pred = model(batch.x, batch.edge_index, batch.scalars, batch.batch)
         p = targets_to_physical(pred, batch, scalers).cpu().numpy()[::stride]
         t = targets_to_physical(batch.y, batch, scalers).cpu().numpy()[::stride]
+        p, _ = with_velocity_magnitude(p, scalers.target_columns)
+        t, _ = with_velocity_magnitude(t, scalers.target_columns)
         s = scalers.scalar.inverse_transform(batch.scalars.cpu().numpy())
 
         preds.append(p.astype(np.float32))
@@ -177,7 +185,7 @@ def export_parity(model, loader, scalers: ScalerBundle, path: Path, stride: int)
         camber = np.concatenate(cambers),
         dp_ids = np.asarray(dp_ids, dtype = np.int64),
         stride = stride,
-        target_columns = np.array(scalers.target_columns, dtype = object),
+        target_columns = np.array(output_names(scalers), dtype = object),
     )
     print(f"[eval] parity: {len(dp_ids)} cases, {pred_all.shape[0]:,} points per field "
           f"(every {stride}th node) -> {path.name}")
@@ -197,7 +205,7 @@ def main() -> None:
         cfg = RelativeErrorConfig(mode = MODE, threshold = thr)
         rows.append((thr, relative_errors(model, loader, scalers, cfg, DEVICE)))
 
-    names = list(scalers.target_columns)
+    names = output_names(scalers)
     width = max(len(n) for n in names)
     print("\n" + "=" * 78)
     print(f"near-zero threshold sweep ({MODE}, threshold x field RMS), {SPLIT} split")

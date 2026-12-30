@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import numpy as np
+from scipy.spatial import cKDTree
 
 # settings
 
@@ -12,8 +15,9 @@ LEADING_EDGE_X = 0.0 # position of the leading edge in the CFD domain
 LEADING_EDGE_Y = 1.0
 
 N_PANELS = 200 # outline points per surface
-QUERY_OFFSET = 1e-4 # how far outside the surface to look for the adjacent cell
-MATCH_RADIUS = 50 * QUERY_OFFSET # a panel with no cell centre within this distance is left out
+WALL_PANELS = 2000 # outline points per surface for the wall direction
+WALL_SEARCH = 2e-3 # first cells are looked for within this distance of the outline
+MAX_FIRST_SPACING = 5e-5 # a cell on the foil has its neighbour within this distance, about 22 micrometres on this mesh
 
 
 def naca4_profile(m: float, p: float, t: float, n: int = N_PANELS) -> np.ndarray:
@@ -49,9 +53,9 @@ def naca4_profile(m: float, p: float, t: float, n: int = N_PANELS) -> np.ndarray
     ])
 
 
-def foil_outline(m: float, p: float, t: float, aoa_deg: float) -> np.ndarray:
+def foil_outline(m: float, p: float, t: float, aoa_deg: float, n: int = N_PANELS) -> np.ndarray:
     "The outline rotated about the leading edge and placed in the CFD domain"
-    xy = naca4_profile(m, p, t)
+    xy = naca4_profile(m, p, t, n)
     a = np.radians(aoa_deg)
     c, s = np.cos(-a), np.sin(-a) # negative: nose-up for a positive angle
     rot = np.stack([xy[:, 0] * c - xy[:, 1] * s,
@@ -78,3 +82,31 @@ def panels(outline: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     normal /= length[:, None]
 
     return 0.5 * (a + b), normal, length
+
+
+def first_cells(
+    nodes: np.ndarray, # x, y, cell volume
+    design: Sequence[float] # m, p, t, AoA
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """The layer of cells on the foil: their index, distance to the wall, outward wall normal and face length,
+    and the fraction of the outline they cover. The distance and face length come from the cells, since the
+    meshed wall is up to 0.3 mm from the outline at the nose and the cells are at 10 micrometres from it"""
+    xy, volume = nodes[:, :2], nodes[:, 2]
+    mid, normal, ds = panels(foil_outline(*design, n = WALL_PANELS))
+    dist, k = cKDTree(mid).query(xy)
+    near = np.flatnonzero(dist < WALL_SEARCH)
+    normal = normal[k[near]]
+
+    # a first cell has all its nearest neighbours on the outer side
+    spacing, idx = cKDTree(xy).query(xy[near], k = 5) # column 0 is the cell itself
+    height = ((xy[idx[:, 1:]] - xy[near][:, None]) * normal[:, None]).sum(axis = 2)
+    ok = (height > 0).all(axis = 1) & (spacing[:, 1] < MAX_FIRST_SPACING)
+    if not ok.any():
+        raise ValueError("no first cells found on the foil")
+    cell, second = near[ok], idx[ok, 1]
+
+    # both cells share the same face length, so the ratio of their volumes is the growth of the layer height
+    growth = volume[second] / volume[cell]
+    y = height[ok, 0] / (1 + growth)
+    face = volume[cell] / (2 * y)
+    return cell, y, normal[ok], face, float(face.sum() / ds.sum())

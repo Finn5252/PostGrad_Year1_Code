@@ -13,16 +13,18 @@ from typing import TYPE_CHECKING, Optional, Sequence
 import h5py
 import numpy as np
 import torch
-from scipy.spatial import cKDTree
+from scipy.spatial import Delaunay, cKDTree
 from torch_geometric.data import Data
 
+from geometry import MAX_FIRST_SPACING
 from settings import RHO
 
 if TYPE_CHECKING:
-    from surface import PanelCache
+    from losses import PanelCache, StencilCache
 
 MIN_NODES_AFTER_CROP = 16   # a case with fewer than this inside the box is an error
 TARGET_NORMALISATIONS = ("none", "freestream")
+GRAPHS = ("knn", "delaunay")
 
 # configuration
 
@@ -42,13 +44,15 @@ class DataConfig:
 
     # column names
     node_columns: Sequence[str] = ("x", "y", "cell_volume")
-    target_columns: Sequence[str] = ("static_pressure", "velocity_magnitude")
+    target_columns: Sequence[str] = ("static_pressure", "x_velocity", "y_velocity")
+    extra_columns: Sequence[str] = () # read with the targets but not predicted, e.g. for the momentum loss
     scalar_columns: Sequence[str] = ("m", "p", "t", "AoA", "V_in")
     x_column: str = "x"
     y_column: str = "y"
 
     crop: Optional[CropBox] = None
-    knn_k: int = 4
+    graph: str = "knn" # how the model's graph is built, "knn" or "delaunay"
+    knn_k: int = 4 # used by "knn" only
     cache_dir: str = "cache"
 
     # KNN graph with gaussian weights, used by the loss only
@@ -66,6 +70,8 @@ class DataConfig:
             raise ValueError(f"split fractions must sum to 1, got {self.split_fractions}")
         if self.knn_k < 1:
             raise ValueError("knn_k must be >=1")
+        if self.graph not in GRAPHS:
+            raise ValueError(f"graph must be one of {GRAPHS}, got {self.graph!r}")
         if self.reg_k is not None and self.reg_k < 1:
             raise ValueError("reg_k must be >=1, or None to disable the regularization graph")
         if self.target_normalisation not in TARGET_NORMALISATIONS:
@@ -81,7 +87,7 @@ class DataConfig:
                 )
 
     def cache_key(self, store_fingerprint: str) -> str:
-        "Identifies a cached KNN build. Changing the crop or k changes the key"
+        "Identifies a cached graph build. Changing the crop, the graph type or k changes the key"
         # Everything that affects the graphs goes into the hash
         payload = {
             "store": store_fingerprint,
@@ -89,8 +95,9 @@ class DataConfig:
             "x_column": self.x_column,
             "y_column": self.y_column,
             "crop": asdict(self.crop) if self.crop is not None else None,
-            "knn_k": self.knn_k,
         }
+        # knn keeps the key it had before the graph could be chosen, so existing caches stay valid
+        payload.update({"knn_k": self.knn_k} if self.graph == "knn" else {"graph": "delaunay-v1"})
         return _hash(payload)
 
     def reg_cache_key(self, store_fingerprint: str, version: str) -> str:
@@ -218,12 +225,24 @@ def freestream_reference(v_in, target_columns: Sequence[str], rho: float, like =
         cat = lambda cols: np.concatenate(cols, axis = 1)
     lookup = {
         "static_pressure": 0.5 * rho * v**2,
+        "x_velocity": v,
+        "y_velocity": v,
         "velocity_magnitude": v,
     }
     missing = [n for n in target_columns if n not in lookup]
     if missing:
         raise KeyError(f"no freestream reference defined for field(s) {missing}")
     return cat([lookup[n] for n in target_columns])
+
+def with_velocity_magnitude(y, target_columns: Sequence[str]):
+    "Fields in physical units with |V| added from its components, so errors compare with runs that predicted |V|"
+    names = list(target_columns)
+    if "velocity_magnitude" in names or not {"x_velocity", "y_velocity"} <= set(names):
+        return y, names
+    u, v = y[:, names.index("x_velocity")], y[:, names.index("y_velocity")]
+    if isinstance(y, torch.Tensor):
+        return torch.cat([y, torch.hypot(u, v)[:, None]], dim = 1), names + ["velocity_magnitude"]
+    return np.concatenate([y, np.hypot(u, v)[:, None]], axis = 1), names + ["velocity_magnitude"]
 
 def targets_to_physical(z, batch, scalers: ScalerBundle):
     "Scaled predictions or targets back to Pa and m/s, for either normalisation mode"
@@ -294,6 +313,9 @@ class CaseStore:
         self.target_idx = _select_by_name(
             self.available_target_columns, cfg.target_columns, "target"
         )
+        self.extra_idx = _select_by_name(
+            self.available_target_columns, cfg.extra_columns, "extra"
+        )
         self.scalar_idx = _select_by_name(
             self.available_scalar_columns, cfg.scalar_columns, "scalar"
         )
@@ -358,6 +380,15 @@ class CaseStore:
             nodes, targets = nodes[keep], targets[keep]
         return nodes, targets, scalars, dp_id
 
+    def cropped_extras(self, i: int) -> np.ndarray:
+        "The extra columns of case i, for the same cells as cropped_case"
+        a, b = int(self.node_offsets[i]), int(self.node_offsets[i + 1])
+        extras = np.asarray(self.file["targets"][a:b, :], dtype = np.float64)[:, self.extra_idx]
+        if self.cfg.crop is not None:
+            nodes = np.asarray(self.file["node_data"][a:b, :], dtype = np.float64)[:, self.node_idx]
+            extras = extras[self.cfg.crop.mask(nodes[:, self.x_pos], nodes[:, self.y_pos])]
+        return extras
+
     def v_in(self, i: int) -> float:
         "Raw (unscaled) inlet velocity of case i"
         return float(self.scalars_raw[i, self.v_in_idx])
@@ -389,6 +420,30 @@ def knn_edge_index(xy: np.ndarray, k: int) -> np.ndarray:
     pairs = np.unique(np.stack([src[keep], dst[keep]], axis = 1), axis = 0)
     return pairs.T.astype(np.int64)
 
+def delaunay_pairs(xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Unordered pairs (E, 2) of cells linked by a Delaunay triangulation, without the links that cross the foil,
+    and the cells on the edge of the crop"""
+    # the cells on the foil are found from the mesh: all their nearest neighbours lie on one side. The NACA
+    # outline is not used, since in places it is further from the meshed wall than the cells are
+    dist, idx = cKDTree(xy).query(xy, k = 5) # column 0 is the cell itself
+    ahead = xy[idx[:, 1:]] - xy[:, None]
+    on_foil = (dist[:, 1] < MAX_FIRST_SPACING) & ((ahead * ahead[:, :1]).sum(axis = 2) > 0).all(axis = 1)
+
+    # the triangulation also fills the foil. Those triangles have all three corners on it
+    tri = Delaunay(xy)
+    t = tri.simplices[~on_foil[tri.simplices].all(axis = 1)].astype(np.int64)
+    ends = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), axis = 1)
+    # each pair packed into one integer, so np.unique can drop the duplicates
+    code = np.unique(ends[:, 0] * len(xy) + ends[:, 1])
+    return np.stack([code // len(xy), code % len(xy)], axis = 1), np.unique(tri.convex_hull)
+
+def build_edge_index(xy: np.ndarray, graph: str, k: int) -> np.ndarray:
+    "The model's graph for one case, both directions of every link, as a (2, E) array"
+    if graph == "knn":
+        return knn_edge_index(xy, k)
+    pairs, _ = delaunay_pairs(xy)
+    return np.concatenate([pairs, pairs[:, ::-1]]).T.astype(np.int64)
+
 def gaussian_knn_pairs(xy: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
     "Unordered KNN pairs (E, 2) and the gaussian weight (E,) of each"
     n = xy.shape[0]
@@ -418,10 +473,10 @@ def gaussian_knn_pairs(xy: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
     return np.stack([lo, hi], axis = 1).astype(np.int32), w.astype(np.float32)
 
 class GraphCache:
-    "On-disk cache of the KNN connectivity, keyed by the crop + KNN configuration."
+    "On-disk cache of the model's graphs, keyed by the crop and the graph configuration."
     def __init__(self, cfg: DataConfig, store: CaseStore) -> None:
         self.key = cfg.cache_key(store.fingerprint)
-        self.path = Path(cfg.cache_dir) / f"knn_{self.key}.npz"
+        self.path = Path(cfg.cache_dir) / f"{cfg.graph}_{self.key}.npz"
         self.cfg = cfg
         self.store = store
         self._edges: Optional[list[np.ndarray]] = None
@@ -434,16 +489,17 @@ class GraphCache:
                 flat[:, int(offsets[i]): int(offsets[i + 1])] for i in range(len(offsets) - 1)
             ]
             if verbose:
-                print(f"[data] loaded cached KNN graphs from {self.path}")
+                print(f"[data] loaded cached {self.cfg.graph} graphs from {self.path}")
             return
 
         if verbose:
-            print(f"[data] building KNN graphs (k={self.cfg.knn_k}) -> {self.path}")
+            k_text = f" (k={self.cfg.knn_k})" if self.cfg.graph == "knn" else ""
+            print(f"[data] building {self.cfg.graph} graphs{k_text} -> {self.path}")
         edges = []
         for i in range(self.store.n_cases):
             nodes, _, _, _ = self.store.cropped_case(i)
             xy = nodes[:, [self.store.x_pos, self.store.y_pos]]
-            edges.append(knn_edge_index(xy, self.cfg.knn_k))
+            edges.append(build_edge_index(xy, self.cfg.graph, self.cfg.knn_k))
 
         offsets = np.cumsum([0] + [e.shape[1] for e in edges]).astype(np.int64)
         flat = np.concatenate(edges, axis=1) if edges else np.zeros((2, 0), dtype=np.int64)
@@ -534,14 +590,16 @@ class GraphDataset(torch.utils.data.Dataset):
             scalers: ScalerBundle,
             reg_cache: Optional[RegGraphCache] = None,
             panel_cache: Optional[PanelCache] = None,
+            stencil_cache: Optional[StencilCache] = None,
     ) -> None:
         self.store = store
         self.cache = cache
         self.indices = list(indices)
         self.scalers = scalers
         self.reg_cache = reg_cache
-        # set by train.py when a surface loss is on
+        # set by train.py when a loss that needs them is on
         self.panel_cache = panel_cache
+        self.stencil_cache = stencil_cache
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -594,6 +652,24 @@ class GraphDataset(torch.utils.data.Dataset):
             data.panel_index = torch.from_numpy(np.ascontiguousarray(cell, dtype = np.int64))
             data.panel_nx_ds = torch.from_numpy(np.ascontiguousarray(nx_ds, dtype = np.float64))
             data.panel_ds = torch.from_numpy(np.ascontiguousarray(ds, dtype = np.float64))
+
+        if self.stencil_cache is not None:
+            pairs, distance = self.stencil_cache[i]
+            if len(distance) != nodes.shape[0]:
+                raise RuntimeError(
+                    f"cached stencils for case {i} hold {len(distance)} cells "
+                    f"but the cropped case has {nodes.shape[0]} -- the cache is stale"
+                )
+            data.stencil_index = torch.from_numpy(np.ascontiguousarray(pairs.T, dtype = np.int64))
+            data.wall_distance = torch.from_numpy(np.array(distance, dtype = np.float32))
+            # raw coordinates and areas, since the derivatives are taken in physical space
+            data.cell_xy = torch.from_numpy(nodes[:, [self.store.x_pos, self.store.y_pos]])
+            data.cell_area = torch.from_numpy(nodes[:, list(self.store.cfg.node_columns).index("cell_volume")].copy())
+
+        if self.store.cfg.extra_columns:
+            extras = self.store.cropped_extras(i)
+            for k, name in enumerate(self.store.cfg.extra_columns):
+                data[name] = torch.from_numpy(extras[:, k].copy())
         return data
 
 def _split_indices(
@@ -634,7 +710,7 @@ def fit_scalers(store: CaseStore, train_indices: Sequence[int], cfg: DataConfig)
 def build_splits(
     cfg: DataConfig, verbose: bool = True
 ) -> tuple[GraphDataset, GraphDataset, GraphDataset, ScalerBundle, CaseStore]:
-    "Load, crop, build/load the KNN cache, fit scalers on train, return the splits."
+    "Load, crop, build/load the graph cache, fit scalers on train, return the splits."
     store = CaseStore(cfg)
     cache = GraphCache(cfg, store)
     cache.build_or_load(verbose=verbose)

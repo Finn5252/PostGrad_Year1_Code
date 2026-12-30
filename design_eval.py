@@ -9,18 +9,18 @@ from typing import Optional
 import numpy as np
 import torch
 
-from data import CropBox, MIN_NODES_AFTER_CROP, ScalerBundle, freestream_reference, knn_edge_index
+from data import CropBox, MIN_NODES_AFTER_CROP, ScalerBundle, build_edge_index, freestream_reference
 from evaluate import DEVICE, load_run
-from forces import force_coefficient, integrate
-from geometry import foil_outline
+from forces import force_coefficient, pressure_forces
+from geometry import first_cells
 from model import GCNSurrogate
-from pack_h5 import CSV_HEADER, read_case, read_header
+from pack_h5 import read_case
 from settings import RUN_DIR
 
 # settings
 
 DESIGN_VARS = ("m", "p", "t", "AoA") # the variables being optimised
-MIN_PANELS_MATCHED = 0.95 # a design with a smaller fraction of its panels matched to a cell has failed
+MIN_WALL_COVERED = 0.95 # a design with first cells on a smaller fraction of its outline has failed
 
 
 @dataclass
@@ -28,27 +28,28 @@ class Surrogate:
     "A trained model with everything needed to score a new mesh"
     model: GCNSurrogate
     crop: Optional[CropBox]
+    graph: str
     knn_k: int
     scalers: ScalerBundle
 
 
 def load_surrogate(run_dir: Path = RUN_DIR) -> Surrogate:
-    "The model in the run directory, with its own crop, k and scalers"
+    "The model in the run directory, with its own crop, graph and scalers"
     model, data_cfg = load_run(tag = "design", run_dir = run_dir)
     scalers = ScalerBundle.load(run_dir / "scalers.json")
-    return Surrogate(model, data_cfg.crop, data_cfg.knn_k, scalers)
+    return Surrogate(model, data_cfg.crop, data_cfg.graph, data_cfg.knn_k, scalers)
 
 
-def coefficients(xy: np.ndarray, pressure: np.ndarray, design: dict, v_in: float) -> dict:
+def coefficients(nodes: np.ndarray, pressure: np.ndarray, design: dict, v_in: float) -> dict:
     "Cl, Cdp and their ratio from the pressure in Pa at each cell"
-    outline = foil_outline(*(design[n] for n in DESIGN_VARS))
-    lift, drag, matched = integrate(xy, pressure, outline)
+    wall = first_cells(nodes, [design[n] for n in DESIGN_VARS])
+    lift, drag = pressure_forces(wall, pressure)
     cl, cdp = force_coefficient(lift, v_in), force_coefficient(drag, v_in)
     return {
         "Cl": cl,
         "Cdp": cdp,
         "L_Dp": cl / cdp if cdp > 0 else float("nan"), # a negative drag would give a meaningless ratio
-        "panels_matched": matched,
+        "wall_covered": wall[-1],
     }
 
 
@@ -63,7 +64,7 @@ def score_nodes(sur: Surrogate, nodes: np.ndarray, design: dict, v_in: float) ->
         raise ValueError(f"only {nodes.shape[0]} cells inside the crop box")
 
     xy = nodes[:, :2]
-    edge_index = torch.from_numpy(knn_edge_index(xy, sur.knn_k)).to(DEVICE)
+    edge_index = torch.from_numpy(build_edge_index(xy, sur.graph, sur.knn_k)).to(DEVICE)
     x = torch.from_numpy(sur.scalers.node.transform(nodes)).to(DEVICE)
 
     values = {**design, "V_in": v_in}
@@ -78,15 +79,12 @@ def score_nodes(sur: Surrogate, nodes: np.ndarray, design: dict, v_in: float) ->
         y = y * freestream_reference(v, sur.scalers.target_columns, sur.scalers.rho, like = y)
     i_pressure = list(sur.scalers.target_columns).index("static_pressure")
     pressure = y[:, i_pressure].cpu().numpy()
-    return {**coefficients(xy, pressure, design, v_in), "n_cells": int(nodes.shape[0])}
+    return {**coefficients(nodes, pressure, design, v_in), "n_cells": int(nodes.shape[0])}
 
 
 def score_csv(sur: Surrogate, path: Path, design: dict, v_in: float) -> dict:
     "Predicted coefficients of one design from its Fluent export"
-    header = read_header(path)
-    if header != CSV_HEADER:
-        raise ValueError(f"{path.name}: unexpected header {header}, expected {CSV_HEADER}")
-    nodes, _, _ = read_case(path)
+    nodes, _, _ = read_case(path, columns = ())
     return score_nodes(sur, nodes, design, v_in)
 
 
@@ -99,4 +97,4 @@ def cfd_coefficients(
     if crop is not None:
         keep = crop.mask(nodes[:, 0], nodes[:, 1])
         nodes, pressure = nodes[keep], pressure[keep]
-    return coefficients(nodes[:, :2], pressure, design, v_in)
+    return coefficients(nodes, pressure, design, v_in)

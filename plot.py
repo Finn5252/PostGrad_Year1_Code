@@ -60,9 +60,19 @@ PAPER_RC = {
 # name, unit, scale factor, colour map
 FIELD_LABELS = {
     "static_pressure": ("Pressure", "kPa", 1e-3, "autumn_r"),
+    "x_velocity": ("x velocity", "m/s", 1.0, "viridis"),
+    "y_velocity": ("y velocity", "m/s", 1.0, "viridis"),
     "velocity_magnitude": ("Velocity magnitude", "m/s", 1.0, "viridis"),
 }
 DEFAULT_FIELD = ("", "", 1.0, "viridis") # for a field with no entry above
+
+# file name, name, symbol, error band drawn
+FORCE_LABELS = {
+    "Cl": ("lift", "lift coefficient", "$C_l$", 0.05),
+    "Cdp": ("pressure_drag", "pressure drag coefficient", "$C_{d,p}$", 0.10),
+    "Cdf": ("friction_drag", "friction drag coefficient", "$C_{d,f}$", 0.05),
+    "Cd": ("total_drag", "total drag coefficient", "$C_d$", 0.05),
+}
 
 
 def load_case(path: Path) -> dict:
@@ -175,7 +185,7 @@ def plot_error(case: dict, field_index: int) -> None:
 
     # the same per-case reference as the NMAPE in evaluate.py
     v_in = float(case["scalars"][case["scalar_columns"].index("V_in")])
-    ref = v_in if name == "velocity_magnitude" else 0.5 * RHO * v_in**2
+    ref = 0.5 * RHO * v_in**2 if name == "static_pressure" else v_in
     nmape = 100.0 * float(np.abs(pred - true).mean() / ref)
     worst = 100.0 * float(np.abs(pred - true).max() / ref)
 
@@ -196,7 +206,7 @@ def plot_error(case: dict, field_index: int) -> None:
     ax.set_ylabel("y")
     ax.set_aspect("equal")
     ax.text(0.01, -0.28, f"max |error| = {span:.4g} {unit},  "
-            f"normalised by {'V_in' if name == 'velocity_magnitude' else '0.5*rho*V_in^2'}"
+            f"normalised by {'0.5*rho*V_in^2' if name == 'static_pressure' else 'V_in'}"
             f" = {ref:.4g}",
             transform = ax.transAxes, fontsize = 8, color = "0.35")
 
@@ -236,9 +246,36 @@ def _panel_letter(ax, k: int) -> None:
             ha = "right", va = "bottom")
 
 
+def _field_panel(ax, points, name):
+    "One parity panel: predicted against actual at every cell, shaded by camber (highest on top)."
+    label, unit, _, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
+    x, y, c = points
+    # larger, semi-transparent points, high camber on top
+    sc = ax.scatter(x, y, c = c, s = 3, alpha = 0.6,
+                    linewidths = 0, cmap = "viridis", vmin = 0.0, vmax = 0.04,
+                    rasterized = True)
+
+    # one range for both axes, so the 1:1 line runs corner to corner
+    lo = min(ax.get_xlim()[0], ax.get_ylim()[0])
+    hi = max(ax.get_xlim()[1], ax.get_ylim()[1])
+    line = np.array([lo, hi])
+    ax.plot(line, line, "r--", label = "1:1 line")
+    # true relative bands
+    ax.plot(line, line * 1.1, "k--", linewidth = 0.6, label = "+10% error")
+    ax.plot(line, line * 0.9, "k--", linewidth = 0.6, label = "-10% error")
+    ax.set_xlim(line)
+    ax.set_ylim(line)
+    ax.set_xlabel(f"Actual {label.lower()} [{unit}]" if unit else f"Actual {label}")
+    ax.set_ylabel(f"Predicted {label.lower()} [{unit}]" if unit else f"Predicted {label}")
+    ax.set_aspect("equal", adjustable = "box")
+    ax.grid(True, linewidth = 0.4, alpha = 0.5)
+    ax.legend(loc = "upper left", frameon = True)
+    return sc
+
+
 @plt.rc_context(PAPER_RC)
 def plot_parity() -> None:
-    "Predicted against actual for every case in the split, shaded by camber (highest on top)."
+    "Predicted against actual for every case in the split: all fields in one figure, and one figure per field."
     if not PARITY_FILE.exists():
         print(f"[plot] no {PARITY_FILE.name}, skipping parity "
               "(run evaluate.py with PARITY_ALL = True)")
@@ -247,47 +284,37 @@ def plot_parity() -> None:
     z = np.load(PARITY_FILE, allow_pickle = True)
     pred, true, camber = z["pred"], z["true"], z["camber"]
     names = [str(c) for c in z["target_columns"]]
-    n_cases = len(z["dp_ids"])
-    stride = int(z["stride"])
 
-    # one column wide, panels stacked; constrained layout makes room for the
-    # shared colourbar
-    fig, ax = plt.subplots(len(names), 1, figsize = (COL_W, 2.75 * len(names) + 0.6),
-                           layout = "constrained")
-    ax = np.atleast_1d(ax)
-
+    points = []
     for k, name in enumerate(names):
-        label, unit, scale, _ = FIELD_LABELS.get(name, (name,) + DEFAULT_FIELD[1:])
-        x, y, c = _thin_to_pixels(true[:, k] * scale, pred[:, k] * scale, camber)
-        # larger, semi-transparent points, high camber on top
-        sc = ax[k].scatter(x, y, c = c, s = 3, alpha = 0.6,
-                           linewidths = 0, cmap = "viridis", vmin = 0.0, vmax = 0.04,
-                           rasterized = True)
+        scale = FIELD_LABELS.get(name, DEFAULT_FIELD)[2]
+        points.append(_thin_to_pixels(true[:, k] * scale, pred[:, k] * scale, camber))
 
-        # one range for both axes, so the 1:1 line runs corner to corner
-        lo = min(ax[k].get_xlim()[0], ax[k].get_ylim()[0])
-        hi = max(ax[k].get_xlim()[1], ax[k].get_ylim()[1])
-        line = np.array([lo, hi])
-        ax[k].plot(line, line, "r--", label = "1:1 line")
-        # true relative bands
-        ax[k].plot(line, line * 1.1, "k--", linewidth = 0.6, label = "+10% error")
-        ax[k].plot(line, line * 0.9, "k--", linewidth = 0.6, label = "-10% error")
-        ax[k].set_xlim(line)
-        ax[k].set_ylim(line)
-        ax[k].set_xlabel(f"Actual {label.lower()} [{unit}]" if unit else f"Actual {label}")
-        ax[k].set_ylabel(f"Predicted {label.lower()} [{unit}]" if unit else f"Predicted {label}")
-        ax[k].set_aspect("equal", adjustable = "box")
-        ax[k].grid(True, linewidth = 0.4, alpha = 0.5)
-        ax[k].legend(loc = "upper left", frameon = True)
+    # one column wide with panels stacked, or full width in two columns for more than two fields.
+    # constrained layout makes room for the shared colourbar
+    cols = 1 if len(names) <= 2 else 2
+    rows = -(-len(names) // cols) # rounded up
+    fig, axes = plt.subplots(rows, cols, figsize = (COL_W if cols == 1 else PAGE_W, 2.75 * rows + 0.6),
+                             layout = "constrained", squeeze = False)
+    ax = axes.ravel()
+    for unused in ax[len(names):]:
+        unused.set_visible(False)
+    for k, name in enumerate(names):
+        sc = _field_panel(ax[k], points[k], name)
         _panel_letter(ax[k], k)
-
     fig.colorbar(sc, ax = ax, label = "maximum camber [m]", location = "bottom",
                  shrink = 0.8, aspect = 30)
-
-    #fig.suptitle(f"Parity -- {n_cases} cases, {pred.shape[0]:,} points per field "
-                 #f"(every {stride}th node)", fontsize = 10)
     _save_paper(fig, "parity")
     plt.close(fig)
+
+    for name, pts in zip(names, points):
+        fig, a = plt.subplots(figsize = (COL_W, 3.6), layout = "constrained")
+        sc = _field_panel(a, pts, name)
+        fig.colorbar(sc, ax = a, label = "maximum camber [m]", location = "bottom",
+                     shrink = 0.8, aspect = 30)
+        _save_paper(fig, f"parity_{name}")
+        plt.close(fig)
+    print(f"[plot] parity  {', '.join(names)}")
 
 
 def _force_panel(ax, true, pred, v_in, label, symbol, band):
@@ -333,7 +360,7 @@ def _force_panel(ax, true, pred, v_in, label, symbol, band):
 
 @plt.rc_context(PAPER_RC)
 def plot_force_parity() -> None:
-    "Integrated lift and pressure drag, predicted against CFD."
+    "Integrated forces, predicted against CFD: lift and pressure drag together, and one figure per force."
     if not FORCES_FILE.exists():
         print(
             f"[plot] no {FORCES_FILE.name}, "
@@ -344,38 +371,37 @@ def plot_force_parity() -> None:
     rows = json.loads(FORCES_FILE.read_text())
     v_in = np.array([r["V_in"] for r in rows])
 
+    def panel(ax, name):
+        _, label, symbol, band = FORCE_LABELS[name]
+        true = np.array([r[f"{name}_cfd"] for r in rows])
+        pred = np.array([r[f"{name}_pred"] for r in rows])
+        return _force_panel(ax, true, pred, v_in, label, symbol, band)
+
     # one column wide, panels stacked
     fig, ax = plt.subplots(2, 1, figsize=(COL_W, 6.3), layout="constrained")
-
-    sc, rel_l = _force_panel(
-        ax[0],
-        np.array([r["Cl_cfd"] for r in rows]),
-        np.array([r["Cl_pred"] for r in rows]),
-        v_in, "lift coefficient", "$C_l$", 0.05,
-    )
-
-    _, rel_d = _force_panel(
-        ax[1],
-        np.array([r["Cdp_cfd"] for r in rows]),
-        np.array([r["Cdp_pred"] for r in rows]),
-        v_in, "pressure drag coefficient", "$C_{d,p}$", 0.10,
-    )
-
-    for k, a in enumerate(ax):
-        _panel_letter(a, k)
+    for k, name in enumerate(("Cl", "Cdp")):
+        sc, _ = panel(ax[k], name)
+        _panel_letter(ax[k], k)
     fig.colorbar(
         sc, ax=ax, label="inlet velocity [m/s]", location="bottom",
         shrink=0.8, aspect=30
     )
-    #fig.suptitle(
-        #f"Integrated forces -- {len(rows)} cases. "
-        #"Pressure drag excludes the viscous component.",
-        #fontsize=10
-    #)
-
     _save_paper(fig, "force_parity")
     plt.close(fig)
-    print(f"[plot] force_parity  Cl {rel_l:.2f}%, Cdp {rel_d:.2f}%")
+
+    for name, (stem, label, _, _) in FORCE_LABELS.items():
+        if f"{name}_cfd" not in rows[0]:
+            print(f"[plot] no {label} in {FORCES_FILE.name}, run forces.py again")
+            continue
+        fig, a = plt.subplots(figsize=(COL_W, 3.6), layout="constrained")
+        sc, rel = panel(a, name)
+        fig.colorbar(
+            sc, ax=a, label="inlet velocity [m/s]", location="bottom",
+            shrink=0.8, aspect=30
+        )
+        _save_paper(fig, f"parity_{stem}")
+        plt.close(fig)
+        print(f"[plot] parity_{stem}  mean error {rel:.2f}%")
 
 
 @plt.rc_context(PAPER_RC)

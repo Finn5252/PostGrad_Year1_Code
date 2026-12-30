@@ -15,7 +15,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
-from pack_h5 import CSV_HEADER, read_header
+from pack_h5 import NODE_COLUMNS, missing_columns, read_header
 
 # settings
 
@@ -356,7 +356,7 @@ def mesh_file(folder: Path) -> Path:
 
 
 def export_cells(case: Path, data: Path | None, out_csv: Path) -> None:
-    "Export the cell-centred values of one case with Fluent, in the format of the training CSVs"
+    "Export the cell-centred values of one case with Fluent, with the columns the surrogate and the force integration need"
     text = MESH_JOURNAL if data is None else SOLVED_JOURNAL.replace("{DATA}", data.resolve().as_posix())
     text = text.replace("{CASE}", case.resolve().as_posix()).replace("{OUT}", out_csv.resolve().as_posix())
     folder = out_csv.parent
@@ -376,8 +376,9 @@ def export_cells(case: Path, data: Path | None, out_csv: Path) -> None:
     if CELL_CENTRED_TOKEN not in stdout.lower():
         raise RuntimeError(f"'{CELL_CENTRED_TOKEN}' missing from the Fluent output -- node values?")
     header = read_header(out_csv)
-    if header != CSV_HEADER:
-        raise RuntimeError(f"unexpected header {header}, expected {CSV_HEADER}")
+    missing = missing_columns(header, [*NODE_COLUMNS, "static_pressure"])
+    if missing:
+        raise RuntimeError(f"column(s) {missing} missing or repeated in the export, found {header}")
 
 
 def export_candidate(cand: Candidate, solve: bool) -> None:
