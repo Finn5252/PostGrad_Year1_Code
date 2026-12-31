@@ -35,8 +35,8 @@ CACHE_DIR = "cache" # graphs, surface panels and derivative stencils
 
 TARGET_NORMALISATION = "freestream" # "none" or "freestream" (Cp and V / V_in, then min-max)
 
-# fields the model predicts. ("static_pressure", "velocity_magnitude") trains the earlier models
-TARGETS = ("static_pressure", "x_velocity", "y_velocity")
+# fields the model predicts. ("static_pressure", "x_velocity", "y_velocity") trains on the velocity components
+TARGETS = ("static_pressure", "velocity_magnitude")
 
 RESUME = False # True continues the run in OUT_DIR from its last epoch. Raise EPOCHS to train a finished run further
 RESUME_LR = 1e-5 # cosine only: learning rate of the added epochs. LR_MIN keeps it constant, higher restarts the decay from there
@@ -54,6 +54,7 @@ SHARED_BLOCKS = 4 # shared GCN/FC blocks
 GCN_BLOCKS = 3 # residual GCN blocks after the shared ones
 CONV = "gatv2" # "gcn", "gat" or "gatv2"
 HEADS = 4 # attention heads
+SHARE_WEIGHTS = True # gatv2 only: one weight matrix for both ends of an edge, about as many parameters as the gcn
 
 # smoothness regularization
 REG_K = None # neighbours in the gaussian graph for the smoothing loss, None = no graph
@@ -575,6 +576,7 @@ def configs() -> tuple[DataConfig, GCNSurrogateConfig, TrainConfig]:
         n_outputs = len(data_cfg.target_columns),
         conv = CONV,
         heads = HEADS,
+        share_weights = SHARE_WEIGHTS,
     )
     train_cfg = TrainConfig(
         # a patience this large never triggers, so a smoke test runs all its epochs

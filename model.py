@@ -23,6 +23,7 @@ class GCNSurrogateConfig:
     n_gcn_blocks: int = 3 # number of gcn blocks with the exception of the final output convolution
     conv: str = "gcn" # "gcn", "gat" or "gatv2"
     heads: int = 4 # attention heads
+    share_weights: bool = False # gatv2 only: one weight matrix for both ends of an edge
 
     def __post_init__(self) -> None:
         if self.n_shared_blocks < 1:
@@ -38,11 +39,11 @@ def make_conv(in_dim: int, out_dim: int, cfg: GCNSurrogateConfig, last: bool = F
     "A graph convolution of the configured type, out_dim wide either way"
     if cfg.conv == "gcn":
         return GCNConv(in_dim, out_dim, add_self_loops = False)
-    # extra holds keyword arguments for one attention type only, e.g. share_weights for gatv2. None are set at present
+    # extra holds keyword arguments for one attention type only
     if cfg.conv == "gat":
         layer, extra = GATConv, {}
     else:
-        layer, extra = GATv2Conv, {}
+        layer, extra = GATv2Conv, {"share_weights": cfg.share_weights}
     if last:
         # heads averaged, so the width stays n_outputs
         return layer(in_dim, out_dim, heads = cfg.heads, concat = False, add_self_loops = False, **extra)
